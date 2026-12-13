@@ -1,0 +1,1268 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phân loại mạch điện tử bằng webcam</title>
+<style>
+  :root {
+    --bg: #0e1116;
+    --panel: #161b22;
+    --panel2: #1c2230;
+    --line: #2a3240;
+    --fg: #e6edf3;
+    --muted: #8b98a9;
+    --ok: #2ea043;
+    --warn: #d29922;
+    --bad: #d73a49;
+    --accent: #388bfd;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 18px;
+    background: var(--bg); color: var(--fg);
+    font-family: "Segoe UI", system-ui, sans-serif;
+    font-size: 14px;
+  }
+  h1 { font-size: 19px; margin: 0 0 4px; font-weight: 600; }
+  .sub { color: var(--muted); font-size: 13px; margin-bottom: 16px; }
+  .wrap { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+  .left { flex: 1 1 560px; min-width: 320px; }
+  .right { flex: 0 1 340px; min-width: 300px; }
+  .videoBox {
+    position: relative; background: #000; border: 1px solid var(--line);
+    border-radius: 12px; overflow: hidden;
+  }
+  video { display: block; width: 100%; height: auto; }
+  .overlay {
+    position: absolute; inset: 0; pointer-events: none;
+  }
+  .overlay .region {
+    position: absolute; left: 19%; top: 19%; width: 62%; height: 62%;
+    border: 2px dashed rgba(255,255,255,.55); border-radius: 8px;
+  }
+  .overlay .badge {
+    position: absolute; top: 10px; left: 10px;
+    background: rgba(0,0,0,.62); border-radius: 8px;
+    padding: 6px 10px; font-size: 13px; font-weight: 600;
+  }
+  .panel {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 12px; padding: 14px; margin-bottom: 12px;
+  }
+  .panel h2 {
+    font-size: 13px; text-transform: uppercase; letter-spacing: .04em;
+    color: var(--muted); margin: 0 0 10px; font-weight: 600;
+  }
+  .verdict { font-size: 22px; font-weight: 700; margin-bottom: 8px; }
+  .verdict.ok { color: var(--ok); }
+  .verdict.maybe { color: var(--warn); }
+  .verdict.no { color: var(--bad); }
+  .bar { height: 14px; background: var(--panel2); border-radius: 8px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .12s linear; }
+  .scoreLine { display: flex; justify-content: space-between; margin-top: 6px; color: var(--muted); font-size: 12px; }
+  table.metrics { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table.metrics td { padding: 4px 0; border-bottom: 1px solid var(--line); }
+  table.metrics td:last-child { text-align: right; font-variant-numeric: tabular-nums; color: var(--fg); }
+  table.metrics td:first-child { color: var(--muted); }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+  button, select {
+    background: var(--panel2); color: var(--fg); border: 1px solid var(--line);
+    border-radius: 8px; padding: 8px 12px; font-size: 13px; cursor: pointer;
+    font-family: inherit;
+  }
+  button:hover, select:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.green { border-color: var(--ok); color: var(--ok); }
+  button.red { border-color: var(--bad); color: var(--bad); }
+  .slider { margin-top: 10px; }
+  .slider label { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+  .slider input { width: 100%; margin: 4px 0 0; accent-color: var(--accent); }
+  .log {
+    font-family: Consolas, monospace; font-size: 12px; color: var(--muted);
+    max-height: 150px; overflow-y: auto; white-space: pre-wrap; line-height: 1.5;
+  }
+  .msg { padding: 8px 10px; border-radius: 8px; font-size: 13px; margin-top: 8px; display: none; white-space: pre-wrap; }
+  .msg.show { display: block; }
+  .msg.err { background: #3a1418; color: #ff9c9c; border: 1px solid #5c1f26; }
+  .msg.info { background: #12202f; color: #9cc4ff; border: 1px solid #1d3a55; }
+  .fps { color: var(--muted); font-size: 12px; margin-top: 6px; }
+</style>
+</head>
+<body>
+
+<h1>Phân loại mạch điện tử bằng webcam</h1>
+<div class="sub">Bản demo dùng heuristic màu sắc + mật độ linh kiện. Không cần cài đặt gì. Bấm “Bắt đầu” và cho phép dùng camera.</div>
+
+<div class="wrap">
+  <div class="left">
+    <div class="videoBox">
+      <video id="video" autoplay playsinline muted></video>
+      <div class="overlay"><div class="badge" id="badge">Chưa bật camera</div><div class="region" id="region"></div></div>
+    </div>
+    <div class="row">
+      <select id="cameraSelect" title="Chọn camera"></select>
+      <button id="startBtn" class="primary">Bắt đầu</button>
+      <button id="stopBtn">Dừng</button>
+      <button id="shotBtn">Chụp ảnh</button>
+      <button id="pickFolderBtn" class="primary">Chọn thư mục lưu mẫu</button>
+      <button id="saveBoardBtn" class="green">Lưu mẫu: MẠCH (phím 1)</button>
+      <button id="saveOtherBtn" class="red">Lưu mẫu: KHÔNG PHẢI (phím 2)</button>
+      <select id="contClass" title="Chụp liên tục vào nhóm nào">
+        <option value="mach">Chụp liên tục → MẠCH</option>
+        <option value="khong_phai">Chụp liên tục → KHÔNG PHẢI</option>
+      </select>
+      <button id="contBtn">Chụp liên tục: TẮT</button>
+      <button id="testBtn">Tự kiểm tra</button>
+      <button id="probeBtn">Thử tất cả camera</button>
+    </div>
+    <div class="row">
+      <label class="form-check" style="display:flex;align-items:center;gap:6px;color:var(--muted);font-size:13px">
+        <input type="checkbox" id="centerOnly" checked> Chỉ phân tích vùng giữa khung (khung nét đứt)
+      </label>
+      <button id="trainBtn" class="primary">Huấn luyện từ mẫu (thư mục / server)</button>
+      <button id="clearModelBtn">Bỏ mô hình (dùng lại heuristic)</button>
+      <button id="espBtn" class="primary">Kết nối thùng (USB)</button>
+      <span id="espNote" class="fps">Thùng: chưa kết nối</span>
+    </div>
+    <div class="fps" id="modelNote">Mô hình: chưa có — đang dùng heuristic</div>
+    </div>
+    <div id="msg" class="msg"></div>
+    <div class="fps" id="camNote">Đang dùng: (chưa bật camera)</div>
+    <div class="fps" id="dataNote">Thư mục mẫu: (chưa chọn) · Phiên này: mạch 0 · không phải 0</div>
+    <div class="fps" id="diag"></div>
+    <div class="fps" id="fps"></div>
+  </div>
+
+  <div class="right">
+    <div class="panel">
+      <h2>Kết quả</h2>
+      <div class="verdict" id="verdict">—</div>
+      <div class="bar"><i id="bar"></i></div>
+      <div class="scoreLine"><span>Điểm tin cậy</span><span id="scoreText">0%</span></div>
+    </div>
+
+    <div class="panel">
+      <h2>Đặc trưng đo được</h2>
+      <table class="metrics">
+        <tr><td>Màu nền PCB (xanh/đen)</td><td id="mPcb">0%</td></tr>
+        <tr><td>Mảng đồng / chân vàng</td><td id="mGold">0%</td></tr>
+        <tr><td>Mật độ chi tiết linh kiện</td><td id="mDet">0%</td></tr>
+        <tr><td>Độ sáng khung hình</td><td id="mBright">0%</td></tr>
+        <tr><td>Độ nét (chống ảnh mờ)</td><td id="mBlur">0</td></tr>
+      </table>
+    </div>
+
+    <div class="panel">
+      <h2>Hiệu chỉnh</h2>
+      <div class="slider">
+        <label>Trọng số màu PCB <span id="vW1">0.45</span></label>
+        <input type="range" id="w1" min="0" max="1" step="0.05" value="0.45">
+      </div>
+      <div class="slider">
+        <label>Trọng số chi tiết <span id="vW2">0.45</span></label>
+        <input type="range" id="w2" min="0" max="1" step="0.05" value="0.45">
+      </div>
+      <div class="slider">
+        <label>Trọng số đồng/vàng <span id="vW3">0.10</span></label>
+        <input type="range" id="w3" min="0" max="1" step="0.05" value="0.10">
+      </div>
+      <div class="slider">
+        <label>Ngưỡng “có thể” <span id="vT1">40</span>%</label>
+        <input type="range" id="t1" min="10" max="80" step="1" value="40">
+      </div>
+      <div class="slider">
+        <label>Ngưỡng “mạch điện tử” <span id="vT2">60</span>%</label>
+        <input type="range" id="t2" min="30" max="95" step="1" value="60">
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Nhật ký</h2>
+      <div class="log" id="log">Sẵn sàng.</div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  // ====== hằng số phân tích ======
+  var AW = 320, AH = 240;          // kích thước khung phân tích
+  var FPS_TARGET = 8;
+  var PCB_FULL = 0.35;             // 35% pixel màu PCB = điểm tối đa
+  var DET_FULL = 0.12;             // 12% pixel có cạnh mạnh = điểm tối đa
+  var GOLD_FULL = 0.05;
+
+  var video = document.getElementById("video");
+  var canvas = document.createElement("canvas");
+  canvas.width = AW; canvas.height = AH;
+  var ctx = canvas.getContext("2d", { willReadFrequently: true });
+
+  var stream = null;
+  var timer = null;
+  var lastT = 0, frames = 0, fpsShown = 0;
+
+  var el = {
+    badge: document.getElementById("badge"),
+    verdict: document.getElementById("verdict"),
+    bar: document.getElementById("bar"),
+    scoreText: document.getElementById("scoreText"),
+    mPcb: document.getElementById("mPcb"),
+    mGold: document.getElementById("mGold"),
+    mDet: document.getElementById("mDet"),
+    mBright: document.getElementById("mBright"),
+    mBlur: document.getElementById("mBlur"),
+    cam: document.getElementById("cameraSelect"),
+    msg: document.getElementById("msg"),
+    log: document.getElementById("log"),
+    fps: document.getElementById("fps")
+  };
+
+  // Vùng phân tích: mặc định chỉ lấy vùng GIỮA khung (vật thường được đưa vào giữa)
+  var REGION_FRAC = 0.62;
+
+  function regionFor(W, H) {
+    var cb = document.getElementById("centerOnly");
+    if (cb && !cb.checked) return null;
+    var w = Math.round(W * REGION_FRAC), h = Math.round(H * REGION_FRAC);
+    return { x0: Math.round((W - w) / 2), y0: Math.round((H - h) / 2), w: w, h: h };
+  }
+
+  // ====== BỘ PHÂN LOẠI: trích đặc trưng (có thể chỉ trên một vùng) ======
+  function classify(imgData, weights, region) {
+    var W = imgData.width, H = imgData.height, d = imgData.data;
+    var x0 = 0, y0 = 0, w = W, h = H;
+    if (region) { x0 = region.x0; y0 = region.y0; w = region.w; h = region.h; }
+
+    var N = w * h;
+    var nGreen = 0, nBlue = 0, nDark = 0, nGold = 0, nSkin = 0;
+    var sumV = 0, sumS = 0, sumS2 = 0;
+    var gray = new Float32Array(W * H);
+
+    for (var y = y0; y < y0 + h; y++) {
+      var row = y * W;
+      for (var x = x0; x < x0 + w; x++) {
+        var p = row + x, i = p * 4;
+        var r = d[i], g = d[i + 1], b = d[i + 2];
+        var mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+        var mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+        var dl = mx - mn;
+        var v = mx / 255;
+        var s = mx === 0 ? 0 : dl / mx;
+        var hue = 0;
+        if (dl !== 0) {
+          if (mx === r) hue = 60 * (((g - b) / dl) % 6);
+          else if (mx === g) hue = 60 * (((b - r) / dl) + 2);
+          else hue = 60 * (((r - g) / dl) + 4);
+          if (hue < 0) hue += 360;
+        }
+        gray[p] = r * 0.299 + g * 0.587 + b * 0.114;
+        sumV += v; sumS += s; sumS2 += s * s;
+
+        if (hue >= 60 && hue <= 170 && s >= 0.20 && v >= 0.08) nGreen++;
+        else if (hue > 175 && hue <= 255 && s >= 0.22 && v >= 0.08) nBlue++;
+        else if (v <= 0.22 && s <= 0.65) nDark++;
+
+        if (hue >= 18 && hue <= 52 && s >= 0.45 && v >= 0.45) nGold++;
+        if (hue >= 5 && hue < 45 && s >= 0.18 && s <= 0.55 && v >= 0.40) nSkin++;
+      }
+    }
+
+    // mật độ cạnh trong vùng
+    var edges = 0, gradSum = 0, inner = Math.max(1, (w - 2) * (h - 2));
+    for (var yy = y0 + 1; yy < y0 + h - 1; yy++) {
+      var rw = yy * W;
+      for (var xx = x0 + 1; xx < x0 + w - 1; xx++) {
+        var idx = rw + xx;
+        var mag = Math.abs(gray[idx + 1] - gray[idx - 1]) + Math.abs(gray[idx + W] - gray[idx - W]);
+        gradSum += mag;
+        if (mag > 60) edges++;
+      }
+    }
+
+    // mật độ cạnh ở lõi giữa (vật thường nằm chính giữa khung)
+    var cw = Math.round(w * 0.40), ch = Math.round(h * 0.40);
+    var cx0 = x0 + Math.round((w - cw) / 2), cy0 = y0 + Math.round((h - ch) / 2);
+    var cEdges = 0, cInner = 0;
+    for (var yc = cy0 + 1; yc < cy0 + ch - 1; yc++) {
+      var rwc = yc * W;
+      for (var xc = cx0 + 1; xc < cx0 + cw - 1; xc++) {
+        var idc = rwc + xc;
+        var mg = Math.abs(gray[idc + 1] - gray[idc - 1]) + Math.abs(gray[idc + W] - gray[idc - W]);
+        cInner++;
+        if (mg > 60) cEdges++;
+      }
+    }
+
+    var pcbRaw = (nGreen + nBlue + 0.45 * nDark) / N;
+    var goldRaw = nGold / N;
+    var detRaw = edges / inner;
+    var pcbNorm = Math.min(1, pcbRaw / PCB_FULL);
+    var detNorm = Math.min(1, detRaw / DET_FULL);
+    var goldNorm = Math.min(1, goldRaw / GOLD_FULL);
+
+    var wsum = weights.pcb + weights.det + weights.gold;
+    if (wsum <= 0) wsum = 1;
+    var score = 100 * (weights.pcb * pcbNorm + weights.det * detNorm + weights.gold * goldNorm) / wsum;
+
+    var valMean = sumV / N, satMean = sumS / N;
+    var satStd = Math.sqrt(Math.max(0, sumS2 / N - satMean * satMean));
+    var edgeCore = cEdges / Math.max(1, cInner);
+    var blur = gradSum / inner;
+    var warn = "";
+    if (valMean < 0.10) warn = "Thiếu sáng";
+    else if (blur < 10) warn = "Ảnh mờ / quá ít chi tiết";
+
+    return {
+      score: Math.max(0, Math.min(100, score)),
+      pcbPct: pcbRaw * 100,
+      goldPct: goldRaw * 100,
+      detPct: detRaw * 100,
+      brightness: valMean * 100,
+      blur: blur,
+      warn: warn,
+      // vector 10 đặc trưng dùng cho mô hình học máy
+      feat: [nGreen / N, nBlue / N, nDark / N, goldRaw, nSkin / N,
+             detRaw, edgeCore, valMean, satMean, satStd]
+    };
+  }
+
+  function weights() {
+    return {
+      pcb: parseFloat(document.getElementById("w1").value),
+      det: parseFloat(document.getElementById("w2").value),
+      gold: parseFloat(document.getElementById("w3").value)
+    };
+  }
+
+  function thresholds() {
+    var t1 = parseFloat(document.getElementById("t1").value);
+    var t2 = parseFloat(document.getElementById("t2").value);
+    if (t2 <= t1) t2 = t1 + 1;
+    return { low: t1, high: t2 };
+  }
+
+  function paint(r) {
+    var t = thresholds();
+    el.mPcb.textContent = r.pcbPct.toFixed(1) + "%";
+    el.mGold.textContent = r.goldPct.toFixed(1) + "%";
+    el.mDet.textContent = r.detPct.toFixed(1) + "%";
+    el.mBright.textContent = r.brightness.toFixed(0) + "%";
+    el.mBlur.textContent = r.blur.toFixed(1);
+
+    el.bar.style.width = r.score.toFixed(1) + "%";
+    el.scoreText.textContent = r.score.toFixed(0) + "%";
+
+    var cls, txt;
+    if (r.score >= t.high && !r.warn) { cls = "ok"; txt = "MẠCH ĐIỆN TỬ"; }
+    else if (r.score >= t.low && !r.warn) { cls = "maybe"; txt = "CÓ THỂ LÀ MẠCH"; }
+    else { cls = "no"; txt = "KHÔNG PHẢI MẠCH"; }
+
+    el.verdict.className = "verdict " + cls;
+    el.verdict.textContent = txt;
+    el.badge.textContent = r.warn ? (r.warn + " — giữ máy ổn định, đủ sáng") : (txt + " · " + r.score.toFixed(0) + "%");
+  }
+
+  // ====== vòng phân tích ======
+  function grabFrame() {
+    ctx.drawImage(video, 0, 0, AW, AH);
+    return ctx.getImageData(0, 0, AW, AH);
+  }
+
+  function tick() {
+    if (!stream) return;
+    var now = performance.now();
+    if (now - lastT < 1000 / FPS_TARGET) { timer = requestAnimationFrame(tick); return; }
+    lastT = now;
+    frames++;
+
+    try {
+      var r = classify(grabFrame(), weights(), regionFor(AW, AH));
+      if (model) r.score = predictProba(model, r.feat) * 100;
+      paint(r);
+      updateVerdictWord(r);   // cập nhật kết quả "BOARD"/"NO" và báo cho thùng nếu đổi
+    } catch (e) {
+      log("Lỗi phân tích: " + e.message);
+    }
+
+    if (now - fpsShown > 1000) {
+      el.fps.textContent = "Phân tích ~" + frames + " khung/giây · " + AW + "×" + AH;
+      frames = 0; fpsShown = now;
+    }
+    timer = requestAnimationFrame(tick);
+  }
+
+  // ====== tiện ích ======
+  function log(s) {
+    var t = new Date().toLocaleTimeString();
+    el.log.textContent = "[" + t + "] " + s + "\n" + el.log.textContent;
+  }
+  function showMsg(text, kind) {
+    el.msg.className = "msg show " + (kind || "info");
+    el.msg.textContent = text;
+  }
+  function hideMsg() { el.msg.className = "msg"; }
+
+  function download(canvasEl, name) {
+    var a = document.createElement("a");
+    a.href = canvasEl.toDataURL("image/png");
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  }
+
+  function snapshotCanvas() {
+    var c = document.createElement("canvas");
+    c.width = video.videoWidth || AW;
+    c.height = video.videoHeight || AH;
+    c.getContext("2d").drawImage(video, 0, 0, c.width, c.height);
+    return c;
+  }
+
+  function stamp() {
+    var d = new Date();
+    function p(n) { return (n < 10 ? "0" : "") + n; }
+    return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + "_" + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+  }
+
+  // Ảnh mẫu: thu nhỏ tối đa 800px chiều rộng cho nhẹ file (đủ để trích đặc trưng)
+  function snapshotSampleCanvas() {
+    var vw = video.videoWidth || AW, vh = video.videoHeight || AH;
+    var maxW = 800;
+    var scale = vw > maxW ? maxW / vw : 1;
+    var c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(vw * scale));
+    c.height = Math.max(1, Math.round(vh * scale));
+    c.getContext("2d").drawImage(video, 0, 0, c.width, c.height);
+    return c;
+  }
+
+  function canvasToBlob(c, cb) {
+    if (c.toBlob) { c.toBlob(cb, "image/jpeg", 0.85); return; }
+    var parts = c.toDataURL("image/jpeg", 0.85).split(",");
+    var bin = atob(parts[1]);
+    var arr = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    cb(new Blob([arr], { type: "image/jpeg" }));
+  }
+
+  // ====== THU MẪU cho huấn luyện ======
+  var dirHandle = null, dirName = "", counts = { mach: 0, khong_phai: 0 };
+  var contTimer = null;
+
+  function updateDataNote(extra) {
+    var n = document.getElementById("dataNote");
+    if (!n) return;
+    n.textContent =
+      "Thư mục mẫu: " + (dirHandle ? dirName : (location.protocol.indexOf("http") === 0
+        ? "dataset/ (tự lưu trên server)" : "(chưa chọn — ảnh sẽ tải về thư mục Downloads)")) +
+      " · Phiên này: mạch " + counts.mach + " · không phải " + counts.khong_phai +
+      (extra ? " · " + extra : "");
+  }
+
+  async function countFilesIn(sub) {
+    var n = 0;
+    try {
+      for await (var e of sub.values()) { if (e.kind === "file") n++; }
+    } catch (err) { }
+    return n;
+  }
+
+  async function pickFolder() {
+    if (!window.showDirectoryPicker) {
+      showMsg("Trình duyệt không hỗ trợ chọn thư mục. Cứ bấm “Lưu mẫu” — ảnh tải về thư mục Downloads.", "err");
+      return;
+    }
+    try {
+      dirHandle = await window.showDirectoryPicker({ mode: "readwrite", id: "dataset-thung-rac" });
+      dirName = dirHandle.name;
+      var m = await dirHandle.getDirectoryHandle("mach", { create: true });
+      var k = await dirHandle.getDirectoryHandle("khong_phai", { create: true });
+      counts.mach = await countFilesIn(m);
+      counts.khong_phai = await countFilesIn(k);
+      updateDataNote("ảnh có sẵn trong thư mục");
+      await loadModelFromFolder();
+      log("Đã chọn thư mục mẫu: " + dirName + " (mạch " + counts.mach + ", không phải " + counts.khong_phai + ")");
+    } catch (e) {
+      if (e.name !== "AbortError") showMsg("Không chọn được thư mục: " + e.name + " — " + e.message, "err");
+    }
+  }
+
+  async function writeSample(kind, quiet) {
+    if (!stream) { if (!quiet) showMsg("Chưa bật camera.", "err"); return; }
+    var name = kind + "_" + stamp() + "_" + (counts[kind] + 1) + ".jpg";
+    var canvasEl = snapshotSampleCanvas();
+
+    if (dirHandle) {
+      try {
+        var sub = await dirHandle.getDirectoryHandle(kind, { create: true });
+        var fh = await sub.getFileHandle(name, { create: true });
+        var wr = await fh.createWritable();
+        await new Promise(function (res) {
+          canvasToBlob(canvasEl, function (b) { wr.write(b).then(res); });
+        });
+        await wr.close();
+        counts[kind]++;
+        updateDataNote();
+        if (!quiet) log("Lưu mẫu " + kind + ": " + name);
+      } catch (e) {
+        showMsg("Ghi file thất bại: " + e.name + " — " + e.message, "err");
+      }
+    } else if (location.protocol.indexOf("http") === 0) {
+      try {
+        var blob = await new Promise(function (resolve, reject) {
+          canvasToBlob(canvasEl, function (image) {
+            if (image) resolve(image);
+            else reject(new Error("Không tạo được ảnh JPEG."));
+          });
+        });
+        var response = await fetch("api/sample/" + kind, {
+          method: "POST",
+          headers: { "Content-Type": "image/jpeg" },
+          body: blob
+        });
+        var result = await response.json();
+        if (!response.ok) throw new Error(result.error || "HTTP " + response.status);
+        counts[kind] = typeof result.count === "number" ? result.count : counts[kind] + 1;
+        updateDataNote();
+        if (!quiet) log("Đã lưu mẫu " + kind + " vào " + result.path);
+      } catch (e) {
+        var message = "Không lưu được mẫu vào dataset/" + kind + ": " + e.message;
+        if (quiet) log(message);
+        else showMsg(message, "err");
+      }
+    } else {
+      canvasToBlob(canvasEl, function (b) {
+        var a2 = document.createElement("a");
+        a2.href = URL.createObjectURL(b);
+        a2.download = name;
+        document.body.appendChild(a2); a2.click(); document.body.removeChild(a2);
+        setTimeout(function () { URL.revokeObjectURL(a2.href); }, 4000);
+      });
+      counts[kind]++;
+      updateDataNote();
+      log("Tải mẫu " + kind + " về Downloads: " + name);
+    }
+  }
+
+  function toggleContinuous() {
+    var btn = document.getElementById("contBtn");
+    if (contTimer) {
+      clearInterval(contTimer); contTimer = null;
+      btn.textContent = "Chụp liên tục: TẮT";
+      log("Đã tắt chụp liên tục.");
+      return;
+    }
+    if (!stream) { showMsg("Bật camera trước đã.", "err"); return; }
+    var kind = document.getElementById("contClass").value;
+    btn.textContent = "Chụp liên tục: BẬT (" + kind + ")";
+    contTimer = setInterval(function () { writeSample(kind, true); }, 700);
+    log("Bật chụp liên tục vào nhóm “" + kind + "” (1 ảnh / 0,7 giây). Hãy xoay/đưa vật ra vào để ảnh đa dạng.");
+  }
+
+  // ====== MÔ HÌNH HỌC TỪ ẢNH MẪU (hồi quy logistic 10 đặc trưng) ======
+  var model = null;
+
+  function updateModelNote() {
+    var n = document.getElementById("modelNote");
+    if (!n) return;
+    if (model) {
+      n.textContent = "Mô hình: đã huấn luyện · học " + (model.nTrain || "?") + " ảnh · kiểm tra " +
+        (model.nTest || 0) + " ảnh · đúng " + (model.acc != null ? model.acc + "%" : "?") + "  · ĐANG DÙNG MÔ HÌNH";
+    } else {
+      n.textContent = "Mô hình: chưa có — đang dùng heuristic";
+    }
+  }
+
+  function predictProba(m, x) {
+    var z = m.b;
+    for (var k = 0; k < m.w.length; k++) z += m.w[k] * ((x[k] - m.mean[k]) / m.std[k]);
+    if (z > 30) z = 30;
+    if (z < -30) z = -30;
+    return 1 / (1 + Math.exp(-z));
+  }
+
+  function fitLogReg(X, Y, idxs) {
+    var d = X[0].length, n = idxs.length, k;
+    var mean = [], std = [];
+    for (k = 0; k < d; k++) { mean.push(0); std.push(0); }
+    for (var a = 0; a < n; a++) {
+      var ii = idxs[a];
+      for (k = 0; k < d; k++) mean[k] += X[ii][k];
+    }
+    for (k = 0; k < d; k++) mean[k] /= n;
+    for (var b2 = 0; b2 < n; b2++) {
+      var jj = idxs[b2];
+      for (k = 0; k < d; k++) { var dv = X[jj][k] - mean[k]; std[k] += dv * dv; }
+    }
+    for (k = 0; k < d; k++) std[k] = Math.sqrt(std[k] / n) + 1e-6;
+
+    var w = [], b = 0, lr = 0.30, L2 = 0.002;
+    for (k = 0; k < d; k++) w.push(0);
+    for (var ep = 0; ep < 2500; ep++) {
+      for (var q = 0; q < n; q++) {
+        var i2 = idxs[q];
+        var z = b;
+        for (k = 0; k < d; k++) z += w[k] * ((X[i2][k] - mean[k]) / std[k]);
+        var p = 1 / (1 + Math.exp(-z));
+        var err = p - Y[i2];
+        for (k = 0; k < d; k++) w[k] -= lr * (err * ((X[i2][k] - mean[k]) / std[k]) + L2 * w[k]);
+        b -= lr * err;
+      }
+    }
+    return { w: w, b: b, mean: mean, std: std, d: d };
+  }
+
+  function loadImageFromFile(file) {
+    return new Promise(function (resolve, reject) {
+      if (window.createImageBitmap) {
+        createImageBitmap(file).then(resolve).catch(reject);
+      } else {
+        var img = new Image();
+        img.onload = function () { resolve(img); };
+        img.onerror = reject;
+        img.src = URL.createObjectURL(file);
+      }
+    });
+  }
+
+  function featuresOfImage(img) {
+    var maxW = 320;
+    var iw = img.width || 320, ih = img.height || 240;
+    var sc = iw > maxW ? maxW / iw : 1;
+    var c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(iw * sc));
+    c.height = Math.max(1, Math.round(ih * sc));
+    var g = c.getContext("2d", { willReadFrequently: true });
+    g.drawImage(img, 0, 0, c.width, c.height);
+    var id = g.getImageData(0, 0, c.width, c.height);
+    return classify(id, weights(), regionFor(c.width, c.height)).feat;
+  }
+
+  async function trainFromFolder() {
+    if (!dirHandle) {
+      showMsg("Trước tiên bấm “Chọn thư mục lưu mẫu” và chọn thư mục dataset (pc-camera\\dataset).", "err");
+      return;
+    }
+    hideMsg();
+    showMsg("Đang đọc ảnh mẫu…", "info");
+
+    var X = [], Y = [];
+    var classes = [["mach", 1], ["khong_phai", 0]];
+    for (var ci = 0; ci < classes.length; ci++) {
+      var cls = classes[ci][0], lab = classes[ci][1], sub;
+      try { sub = await dirHandle.getDirectoryHandle(cls); } catch (e) { continue; }
+      for await (var ent of sub.values()) {
+        if (ent.kind !== "file" || !/\.(jpe?g|png)$/i.test(ent.name)) continue;
+        try {
+          var f = await ent.getFile();
+          var img = await loadImageFromFile(f);
+          X.push(featuresOfImage(img));
+          Y.push(lab);
+          if (img.close) img.close();
+        } catch (e2) { log("Bỏ qua ảnh lỗi: " + ent.name); }
+      }
+    }
+
+    await trainWithData(X, Y);
+  }
+
+  // Gom đặc trưng từ ảnh mẫu qua server (không cần chọn thư mục)
+  async function collectViaServer() {
+    var res = await fetch("api/list");
+    if (!res.ok) throw new Error("server không trả danh sách (HTTP " + res.status + ")");
+    var list = await res.json();
+    var X = [], Y = [];
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i];
+      var lab = p.indexOf("dataset/mach/") === 0 ? 1 : 0;
+      try {
+        var r2 = await fetch(p);
+        var blob = await r2.blob();
+        var img = await loadImageFromFile(blob);
+        X.push(featuresOfImage(img));
+        Y.push(lab);
+        if (img.close) img.close();
+      } catch (e) { }
+    }
+    return { X: X, Y: Y };
+  }
+
+  async function trainViaServer() {
+    hideMsg();
+    showMsg("Đang tải ảnh mẫu từ server…", "info");
+    try {
+      var d = await collectViaServer();
+      await trainWithData(d.X, d.Y);
+    } catch (e) {
+      showMsg("Không lấy được dữ liệu từ server: " + e.message +
+        "\nHãy chắc chắn server đang chạy (mo-camera.bat) và dataset/ có ảnh.", "err");
+    }
+  }
+
+  // Huấn luyện + đánh giá + lưu mô hình
+  async function trainWithData(X, Y) {
+    var nB = Y.filter(function (v) { return v === 1; }).length;
+    var nO = Y.length - nB;
+
+    if (X.length < 8 || nB < 3 || nO < 3) {
+      showMsg("Cần thêm ảnh: hiện có mạch=" + nB + ", không phải=" + nO +
+        ".\nTối thiểu 3 ảnh mỗi loại và tổng ≥ 8; khuyến nghị 50–150 ảnh mỗi loại.", "err");
+      return;
+    }
+
+    var idx = X.map(function (_, i) { return i; });
+    for (var s = idx.length - 1; s > 0; s--) {
+      var t = Math.floor(Math.random() * (s + 1)), tmp = idx[s]; idx[s] = idx[t]; idx[t] = tmp;
+    }
+    var nTest = Math.max(1, Math.round(idx.length * 0.25));
+    var testIdx = idx.slice(0, nTest), trainIdx = idx.slice(nTest);
+
+    var m = fitLogReg(X, Y, trainIdx);
+
+    var cTest = 0, cTrain = 0, i3, i4, pr;
+    for (i3 = 0; i3 < testIdx.length; i3++) {
+      pr = predictProba(m, X[testIdx[i3]]);
+      if ((pr >= 0.5 ? 1 : 0) === Y[testIdx[i3]]) cTest++;
+    }
+    for (i4 = 0; i4 < trainIdx.length; i4++) {
+      pr = predictProba(m, X[trainIdx[i4]]);
+      if ((pr >= 0.5 ? 1 : 0) === Y[trainIdx[i4]]) cTrain++;
+    }
+
+    m.nTrain = trainIdx.length;
+    m.nTest = testIdx.length;
+    m.acc = Math.round(100 * cTest / testIdx.length);
+    m.accTrain = Math.round(100 * cTrain / trainIdx.length);
+    m.nMach = nB; m.nOther = nO;
+    m.trainedAt = new Date().toISOString();
+    model = m;
+    updateModelNote();
+
+    var txt = "Đã huấn luyện trên " + (nB + nO) + " ảnh (mạch " + nB + ", không phải " + nO + ").\n" +
+      "Đúng trên tập học: " + m.accTrain + "%   ·   Đúng trên tập kiểm tra: " + m.acc + "% (" + testIdx.length + " ảnh)\n" +
+      (m.accTrain - m.acc > 25 ? "⚠ Chênh lệch lớn giữa học và kiểm tra: mô hình đang học vẹt, cần thêm ảnh đa dạng hơn.\n" : "") +
+      "Đã lưu model.json.";
+    showMsg(txt, "info");
+    log(txt.replace(/\n/g, " "));
+
+    try {
+      if (dirHandle) {
+        var fh = await dirHandle.getFileHandle("model.json", { create: true });
+        var wr = await fh.createWritable();
+        await wr.write(new Blob([JSON.stringify(m)], { type: "application/json" }));
+        await wr.close();
+      }
+      if (location.protocol.indexOf("http") === 0) {
+        var response = await fetch("api/model", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(m)
+        });
+        if (!response.ok) throw new Error("HTTP " + response.status);
+      }
+    } catch (e) {
+      var saveError = "Không đồng bộ được model.json lên server: " + e.message;
+      log(saveError);
+      showMsg(saveError, "err");
+    }
+
+    return m;
+  }
+
+  async function loadModelFromFolder() {
+    if (!dirHandle) { updateModelNote(); return; }
+    try {
+      var fh = await dirHandle.getFileHandle("model.json");
+      var f = await fh.getFile();
+      var parsed = JSON.parse(await f.text());
+      if (!parsed || !parsed.w) throw new Error("model.json không hợp lệ");
+      model = parsed;
+      log("Đã nạp model.json · học " + model.nTrain + " ảnh · đúng " + model.acc + "% trên tập kiểm tra");
+    } catch (e) {
+      model = null;
+    }
+    updateModelNote();
+  }
+
+  function clearModel() {
+    model = null;
+    updateModelNote();
+    log("Đã bỏ mô hình — quay lại heuristic.");
+  }
+
+  // Nạp model.json đã lưu trên server (khi mở qua http://localhost) để không mất mô hình sau khi tải lại trang
+  async function loadModelFromServer() {
+    if (location.protocol.indexOf("http") !== 0) return;
+    try {
+      var res = await fetch("api/model", { cache: "no-store" });
+      if (!res.ok) return;
+      var parsed = await res.json();
+      if (!parsed || !parsed.w) return;
+      model = parsed;
+      updateModelNote();
+      log("Đã nạp model.json từ server · học " + (parsed.nTrain || "?") + " ảnh · đúng " +
+        (parsed.acc != null ? parsed.acc + "%" : "?") + " trên tập kiểm tra");
+    } catch (e) { /* chưa có model.json — giữ heuristic */ }
+  }
+
+  // ====== camera ======
+  var PREF_KEY = "cam_pref_device_v1";
+
+  function isUsbCam(label) { return /usb/i.test(label || ""); }
+
+  function savePref(id) {
+    try { if (id) localStorage.setItem(PREF_KEY, id); } catch (e) {}
+  }
+
+  function notePref(text) {
+    var n = document.getElementById("camNote");
+    if (n) n.textContent = "Đang dùng: " + (text || "(chưa rõ tên)");
+  }
+
+  // Dòng chẩn đoán môi trường: giúp biết vì sao camera không mở được
+  function fillDiag(extra) {
+    var d = document.getElementById("diag");
+    if (!d) return;
+    var ua = navigator.userAgent;
+    var b = /Edg\//.test(ua) ? "Edge" : /Chrome\//.test(ua) ? "Chrome"
+          : /Firefox\//.test(ua) ? "Firefox" : /Electron\//.test(ua) ? "Electron" : "khác";
+    var parts = [
+      "trình duyệt=" + b,
+      "origin=" + (location.origin || "(file)"),
+      "secure=" + (window.isSecureContext ? "có" : "KHÔNG"),
+      "mediaDevices=" + (navigator.mediaDevices ? "có" : "KHÔNG")
+    ];
+    if (extra) parts.push(extra);
+    d.textContent = "Chẩn đoán — " + parts.join(" · ");
+  }
+
+  // Chọn camera: ưu tiên camera đã lưu, sau đó tới thiết bị có tên chứa "USB"
+  function applyPreferredCamera(cams) {
+    if (!cams.length) return;
+    var saved = null;
+    try { saved = localStorage.getItem(PREF_KEY); } catch (e) {}
+    var pick = null;
+    for (var i = 0; i < cams.length && saved; i++) {
+      if (cams[i].deviceId === saved) { pick = cams[i]; break; }
+    }
+    if (!pick) {
+      for (var j = 0; j < cams.length; j++) {
+        if (isUsbCam(cams[j].label)) { pick = cams[j]; break; }
+      }
+    }
+    if (!pick) pick = cams[0];
+    el.cam.value = pick.deviceId;
+    notePref(pick.label);
+  }
+
+  async function listCameras() {
+    try {
+      var devs = await navigator.mediaDevices.enumerateDevices();
+      var cams = devs.filter(function (d) { return d.kind === "videoinput"; });
+      el.cam.innerHTML = "";
+      cams.forEach(function (c, i) {
+        var o = document.createElement("option");
+        o.value = c.deviceId;
+        o.textContent = (c.label || ("Camera " + (i + 1))) + (isUsbCam(c.label) ? "  ★ USB" : "");
+        el.cam.appendChild(o);
+      });
+      if (!cams.length) {
+        var o2 = document.createElement("option");
+        o2.textContent = "Không thấy camera nào";
+        el.cam.appendChild(o2);
+        notePref("(không thấy camera)");
+        return;
+      }
+      applyPreferredCamera(cams);
+    } catch (e) {
+      log("Không liệt kê được camera: " + e.message);
+    }
+  }
+
+  async function start() {
+    hideMsg();
+    stop(true);
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showMsg("Trình duyệt không hỗ trợ truy cập camera.", "err");
+      fillDiag("không có getUserMedia");
+      return;
+    }
+
+    var chosen = el.cam.value || null;
+
+    // Bước 1: xin quyền để trình duyệt lộ tên thiết bị (label chỉ có sau khi được cấp quyền)
+    try {
+      var tmp = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      tmp.getTracks().forEach(function (t) { t.stop(); });
+      await listCameras();            // nạp lại danh sách kèm tên, ưu tiên USB
+      if (chosen && el.cam.querySelector('option[value="' + chosen + '"]')) el.cam.value = chosen;
+    } catch (e) {
+      var hint = location.protocol === "file:" ? " Nếu bị chặn trên file://, hãy chạy file mo-camera.bat để mở qua http://localhost:8000." : "";
+      var extra = "";
+      if (e.name === "NotReadableError" || e.name === "TrackStartError") {
+        extra = "\n→ Camera đang bị tab khác hoặc ứng dụng khác chiếm. Hãy ĐÓNG các tab khác đang mở trang này, tắt app dùng camera (Zoom/Teams/Camera/OBS), rút-cắm lại USB camera rồi thử lại. Bấm “Thử tất cả camera” để xem cái nào mở được.";
+      } else if (e.name === "NotAllowedError") {
+        extra = "\n→ Quyền camera bị từ chối. Bấm biểu tượng camera trên thanh địa chỉ → Cho phép → tải lại trang.";
+      }
+      showMsg("Không mở được camera: " + e.name + " — " + e.message + extra + hint, "err");
+      log("getUserMedia lỗi: " + e.name);
+      fillDiag("lỗi=" + e.name);
+      return;
+    }
+
+    // Bước 2: mở đúng camera đã chọn (USB Camera)
+    var id = el.cam.value || null;
+    var constraints = {
+      audio: false,
+      video: id ? { deviceId: { exact: id }, width: { ideal: 1280 }, height: { ideal: 720 } }
+                : { width: { ideal: 1280 }, height: { ideal: 720 } }
+    };
+    try {
+      stream = await navigator.mediaDevices.getUserMedia(constraints);
+      video.srcObject = stream;
+      await video.play().catch(function () {});
+      el.badge.textContent = "Đang phân tích…";
+
+      var lbl = (el.cam.selectedIndex >= 0) ? el.cam.options[el.cam.selectedIndex].textContent : "";
+      notePref(lbl);
+      savePref(id);
+      log("Camera đã bật: " + (lbl || "(không rõ tên)"));
+      showMsg("Đã mở: " + (lbl || "camera đã chọn") + " — có thể đổi ở ô chọn bên dưới.", "info");
+
+      frames = 0; fpsShown = performance.now();
+      timer = requestAnimationFrame(tick);
+    } catch (e) {
+      stream = null;
+      showMsg("Không mở được camera đã chọn: " + e.name + " — " + e.message, "err");
+      log("getUserMedia lỗi bước 2: " + e.name);
+    }
+  }
+
+  function stop(quiet) {
+    if (timer) { cancelAnimationFrame(timer); timer = null; }
+    if (stream) {
+      stream.getTracks().forEach(function (t) { t.stop(); });
+      stream = null;
+      video.srcObject = null;
+      el.badge.textContent = "Chưa bật camera";
+      if (!quiet) log("Đã dừng camera.");
+    }
+  }
+
+  // ====== TỰ KIỂM TRA: sinh 2 ảnh tổng hợp rồi so sánh ======
+  function synthBoard() {
+    var c = document.createElement("canvas");
+    c.width = AW; c.height = AH;
+    var g = c.getContext("2d");
+    g.fillStyle = "#0b0e12"; g.fillRect(0, 0, AW, AH);
+    // nền PCB xanh
+    g.fillStyle = "#1e7a3c";
+    g.fillRect(20, 18, AW - 40, AH - 36);
+    // đường mạch (trace) sáng hơn
+    g.strokeStyle = "#2f9c52"; g.lineWidth = 3;
+    for (var i = 0; i < 14; i++) {
+      g.beginPath();
+      g.moveTo(28, 30 + i * 15);
+      g.lineTo(AW - 30, 30 + i * 15 + (i % 2 ? 10 : -6));
+      g.stroke();
+    }
+    // linh kiện: nhiều khối tối nhỏ
+    g.fillStyle = "#161616";
+    for (var y = 30; y < AH - 28; y += 26) {
+      for (var x = 34; x < AW - 40; x += 34) {
+        g.fillRect(x, y, 14, 9);
+        g.fillRect(x + 4, y + 12, 7, 7);
+      }
+    }
+    // chân vàng
+    g.fillStyle = "#d4a017";
+    for (var k = 0; k < 12; k++) g.fillRect(40 + k * 20, AH - 46, 10, 14);
+    g.fillRect(28, 24, 90, 10);
+    return c;
+  }
+
+  function synthNotBoard() {
+    var c = document.createElement("canvas");
+    c.width = AW; c.height = AH;
+    var g = c.getContext("2d");
+    var grd = g.createLinearGradient(0, 0, AW, AH);
+    grd.addColorStop(0, "#d8c6a8");
+    grd.addColorStop(1, "#b9a685");
+    g.fillStyle = grd; g.fillRect(0, 0, AW, AH);
+    // một mảng mềm (giống bàn tay)
+    g.fillStyle = "rgba(214,170,140,.55)";
+    g.beginPath(); g.ellipse(AW * 0.5, AH * 0.55, 88, 62, 0.3, 0, Math.PI * 2); g.fill();
+    return c;
+  }
+
+  function testScore(canvasEl) {
+    var img = canvasEl.getContext("2d").getImageData(0, 0, canvasEl.width, canvasEl.height);
+    return classify(img, weights(), regionFor(canvasEl.width, canvasEl.height));
+  }
+
+  // Kiểm tra bộ huấn luyện bằng dữ liệu tổng hợp (không cần thư mục mẫu)
+  function selfTestTrainer() {
+    var X = [], Y = [], d = 10, i, k;
+    for (i = 0; i < 12; i++) {
+      var a = [];
+      for (k = 0; k < d; k++) a.push(Math.random() * 0.05);
+      a[0] = 0.35 + Math.random() * 0.10;   // tỉ lệ màu PCB cao
+      a[5] = 0.12 + Math.random() * 0.05;   // mật độ cạnh cao
+      X.push(a); Y.push(1);
+    }
+    for (i = 0; i < 12; i++) {
+      var b = [];
+      for (k = 0; k < d; k++) b.push(Math.random() * 0.02);
+      b[0] = 0.01; b[5] = 0.02;
+      X.push(b); Y.push(0);
+    }
+    var idx = X.map(function (_, j) { return j; });
+    var m = fitLogReg(X, Y, idx);
+    var ok = 0;
+    for (var q = 0; q < X.length; q++) {
+      if ((predictProba(m, X[q]) >= 0.5 ? 1 : 0) === Y[q]) ok++;
+    }
+    return { acc: Math.round(100 * ok / X.length) };
+  }
+
+  function selfTest() {
+    var board = testScore(synthBoard());
+    var other = testScore(synthNotBoard());
+    var t = thresholds();
+    var okHeur = (board.score >= t.high) && (other.score < t.low) && (board.score - other.score >= 20);
+    var tr = selfTestTrainer();
+    var ok = okHeur && tr.acc >= 90;
+
+    log("Tự kiểm tra: heuristic PCB=" + board.score.toFixed(1) + "% / khác=" + other.score.toFixed(1) +
+        "% · bộ huấn luyện đúng " + tr.acc + "% => " + (ok ? "ĐẠT" : "KHÔNG ĐẠT"));
+    showMsg(
+      (ok ? "Tự kiểm tra ĐẠT. " : "Tự kiểm tra KHÔNG ĐẠT. ") +
+      "Heuristic: PCB giả " + board.score.toFixed(0) + "% (ngưỡng " + t.high + "%), không phải mạch " +
+      other.score.toFixed(0) + "% (ngưỡng " + t.low + "%). Bộ huấn luyện: đúng " + tr.acc + "% trên dữ liệu thử.",
+      ok ? "info" : "err"
+    );
+  }
+
+  // ====== thử mở lần lượt từng camera để biết cái nào dùng được ======
+  async function probeAllCameras() {
+    hideMsg();
+    var devs = [];
+    try {
+      devs = (await navigator.mediaDevices.enumerateDevices()).filter(function (d) { return d.kind === "videoinput"; });
+    } catch (e) {
+      showMsg("Không liệt kê được camera: " + e.message, "err");
+      return;
+    }
+    if (!devs.length) { showMsg("Không thấy camera nào trên máy.", "err"); return; }
+
+    // Nhả camera đang dùng để phép thử không bị chính trang này chiếm thiết bị
+    stop(true);
+
+    var lines = [];
+    for (var i = 0; i < devs.length; i++) {
+      var name = devs[i].label || ("Camera " + (i + 1));
+      try {
+        var s = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: devs[i].deviceId } }, audio: false });
+        var tr = s.getVideoTracks()[0];
+        var st = (tr && tr.getSettings) ? tr.getSettings() : {};
+        lines.push("✓ " + name + "  —  MỞ ĐƯỢC" + (st.width ? "  (" + st.width + "×" + st.height + ")" : ""));
+        s.getTracks().forEach(function (t) { t.stop(); });
+      } catch (e) {
+        lines.push("✗ " + name + "  —  LỖI: " + e.name);
+      }
+      await new Promise(function (r) { setTimeout(r, 300); });
+    }
+    var summary = lines.join("\n");
+    log("Thử camera:\n" + summary);
+    showMsg(summary, lines.join("").indexOf("✓") >= 0 ? "info" : "err");
+  }
+
+  // ====== GHÉP VỚI THÙNG ESP32-S3 QUA USB SERIAL (WEB SERIAL) ======
+  // Giao thức: PC gửi "BOARD"/"NO" xuống thùng; thùng gửi "SCAN" để hỏi lại kết quả,
+  // và gửi lên các dòng JSON trạng thái (mức đầy, số lượt bỏ, trạng thái nắp...).
+  var serialPort = null, serialWriter = null, serialReader = null, serialOpen = false;
+  var curVerdictWord = "NO";        // kết quả phân loại hiện tại: "BOARD" hoặc "NO"
+
+  function updateEspNote(txt) {
+    var n = document.getElementById("espNote");
+    if (n) n.textContent = "Thùng: " + txt;
+  }
+
+  function verdictWord(r) {
+    var t = thresholds();
+    return (r.score >= t.high && !r.warn) ? "BOARD" : "NO";
+  }
+
+  function updateVerdictWord(r) {
+    var w = verdictWord(r);
+    if (w !== curVerdictWord) { curVerdictWord = w; sendToEsp(w); }
+  }
+
+  function sendToEsp(result) {
+    if (!serialWriter) return;                       // chưa kết nối thùng thì bỏ qua
+    var line = (result === true || result === "BOARD") ? "BOARD" : "NO";
+    try { serialWriter.write(new TextEncoder().encode(line + "\n")).catch(function () {}); }
+    catch (e) { /* cổng vừa đóng */ }
+  }
+  window.sendToEsp = sendToEsp;
+
+  function handleEspLine(line) {
+    if (line === "SCAN") { sendToEsp(curVerdictWord); return; }   // thùng hỏi -> trả lời ngay
+    if (line.charAt(0) === "{") {
+      try {
+        var d = JSON.parse(line);
+        var bits = [];
+        if (d.level != null) bits.push("đầy " + d.level + "%");
+        if (d.deposits != null) bits.push("lượt bỏ " + d.deposits);
+        if (d.state) bits.push("trạng thái " + d.state);
+        updateEspNote("đã nối · " + bits.join(" · "));
+      } catch (e) { }
+    } else if (line.charAt(0) === "#") {
+      log("Thùng: " + line.slice(1).trim());
+    }
+  }
+
+  async function readEspLoop() {
+    var decoder = new TextDecoder(), buffer = "";
+    while (serialOpen && serialPort && serialPort.readable) {
+      serialReader = serialPort.readable.getReader();
+      try {
+        while (true) {
+          var res = await serialReader.read();
+          if (res.done) break;
+          buffer += decoder.decode(res.value, { stream: true });
+          var nl;
+          while ((nl = buffer.indexOf("\n")) >= 0) {
+            var line = buffer.slice(0, nl).replace(/\r$/, "").trim();
+            buffer = buffer.slice(nl + 1);
+            if (line) handleEspLine(line);
+          }
+        }
+      } catch (e) {
+        if (serialOpen) log("Lỗi đọc Serial: " + e.message);
+      } finally {
+        try { serialReader.releaseLock(); } catch (e) {}
+        serialReader = null;
+      }
+    }
+  }
+
+  async function disconnectEsp() {
+    serialOpen = false;
+    try { if (serialReader) { await serialReader.cancel(); } } catch (e) {}
+    await new Promise(function (r) { setTimeout(r, 60); });
+    try { if (serialWriter) { serialWriter.releaseLock(); serialWriter = null; } } catch (e) {}
+    try { if (serialPort) await serialPort.close(); } catch (e) {}
+    serialPort = null;
+    var b = document.getElementById("espBtn");
+    if (b) b.textContent = "Kết nối thùng (USB)";
+    updateEspNote("chưa kết nối");
+    log("Đã ngắt kết nối thùng.");
+  }
+
+  async function connectEsp() {
+    if (serialOpen) { disconnectEsp(); return; }
+    if (!("serial" in navigator)) {
+      showMsg("Trình duyệt không hỗ trợ Web Serial. Hãy dùng Chrome/Edge và mở trang qua " +
+        "http://localhost:8000 (chạy mo-camera.bat), không dùng file://.", "err");
+      return;
+    }
+    try {
+      serialPort = await navigator.serial.requestPort();
+      await serialPort.open({ baudRate: 115200 });
+      serialWriter = serialPort.writable.getWriter();
+      serialOpen = true;
+      document.getElementById("espBtn").textContent = "Ngắt kết nối thùng";
+      updateEspNote("đã nối (115200)");
+      log("Đã kết nối thùng ESP32-S3 qua USB.");
+      sendToEsp(curVerdictWord);
+      readEspLoop();
+    } catch (e) {
+      serialPort = null; serialOpen = false;
+      if (e.name !== "NotFoundError") showMsg("Không mở được cổng Serial: " + e.name + " — " + e.message, "err");
+    }
+  }
+
+  // ====== gắn sự kiện ======
+  document.getElementById("startBtn").addEventListener("click", start);
+  document.getElementById("stopBtn").addEventListener("click", function () { stop(false); });
+
+  document.getElementById("shotBtn").addEventListener("click", function () {
+    if (!stream) { showMsg("Chưa bật camera.", "err"); return; }
+    download(snapshotCanvas(), "anh_" + stamp() + ".png");
+    log("Đã lưu ảnh chụp.");
+  });
+
+  document.getElementById("saveBoardBtn").addEventListener("click", function () { writeSample("mach"); });
+  document.getElementById("saveOtherBtn").addEventListener("click", function () { writeSample("khong_phai"); });
+  document.getElementById("pickFolderBtn").addEventListener("click", pickFolder);
+  document.getElementById("contBtn").addEventListener("click", toggleContinuous);
+  document.getElementById("trainBtn").addEventListener("click", function () {
+    // Ưu tiên thư mục đã chọn; nếu chạy qua http://localhost thì lấy ảnh mẫu từ server.
+    if (dirHandle) trainFromFolder();
+    else if (location.protocol.indexOf("http") === 0) trainViaServer();
+    else trainFromFolder();
+  });
+  document.getElementById("clearModelBtn").addEventListener("click", clearModel);
+  document.getElementById("centerOnly").addEventListener("change", function () {
+    var reg = document.getElementById("region");
+    if (reg) reg.style.display = this.checked ? "block" : "none";
+  });
+
+  // Phím tắt: 1 = chụp vào MẠCH, 2 = chụp vào KHÔNG PHẢI, Space = bật/tắt chụp liên tục
+  document.addEventListener("keydown", function (ev) {
+    var tn = ev.target && ev.target.tagName ? ev.target.tagName : "";
+    if (tn === "INPUT" || tn === "SELECT" || tn === "TEXTAREA") return;
+    if (ev.key === "1") { writeSample("mach"); }
+    else if (ev.key === "2") { writeSample("khong_phai"); }
+    else if (ev.key === " ") { ev.preventDefault(); toggleContinuous(); }
+  });
+
+  document.getElementById("testBtn").addEventListener("click", selfTest);
+  document.getElementById("probeBtn").addEventListener("click", probeAllCameras);
+  document.getElementById("espBtn").addEventListener("click", connectEsp);
+
+  // Đổi camera: ghi nhớ lựa chọn cho các lần sau
+  el.cam.addEventListener("change", function () {
+    savePref(el.cam.value);
+    var lbl = (el.cam.selectedIndex >= 0) ? el.cam.options[el.cam.selectedIndex].textContent : "";
+    notePref(lbl);
+    log("Đổi camera: " + lbl);
+    if (stream) { log("Bấm Bắt đầu để áp dụng camera mới."); }
+  });
+
+  ["w1", "w2", "w3"].forEach(function (id, i) {
+    var input = document.getElementById(id);
+    var out = document.getElementById("vW" + (i + 1));
+    input.addEventListener("input", function () { out.textContent = parseFloat(input.value).toFixed(2); });
+  });
+  document.getElementById("t1").addEventListener("input", function () {
+    document.getElementById("vT1").textContent = this.value;
+  });
+  document.getElementById("t2").addEventListener("input", function () {
+    document.getElementById("vT2").textContent = this.value;
+  });
+
+  fillDiag();
+  updateDataNote();
+  loadModelFromServer();
+
+  if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+    navigator.mediaDevices.enumerateDevices().then(listCameras).catch(function () {});
+  } else {
+    showMsg("Trình duyệt không hỗ trợ truy cập camera (navigator.mediaDevices không có).", "err");
+    fillDiag("không có enumerateDevices");
+  }
+
+  // Cho phép kiểm chứng tự động: mở trang với ?selftest=1 sẽ chạy bài tự kiểm tra ngay
+  if (location.search.indexOf("selftest") !== -1) {
+    try { selfTest(); } catch (e) { log("Loi tu kiem tra: " + e.message); }
+  }
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,333 @@
+"""Local Flask API for the Smart E-Bin image classifier."""
+
+import ipaddress
+import json
+import os
+import time
+from datetime import datetime, timezone
+from threading import Lock
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+import cv2
+import numpy as np
+from flask import Flask, jsonify, request
+
+import camera_python
+
+
+MAX_IMAGE_PIXELS = 30_000_000
+MODEL = None
+MODEL_SIGNATURE = None
+MODEL_LOCK = Lock()
+DEVICE_LOCK = Lock()
+DEVICE_TELEMETRY = None
+DEVICE_ONLINE_TIMEOUT_SECONDS = 15
+COMMAND_LOCK = Lock()
+CAMERA_EWASTE_DETECTED = False
+CAMERA_LAST_ANALYSIS_AT = 0.0
+CAMERA_DETECTION_TIMEOUT_SECONDS = 5.0
+ESP32_CONTROL_TIMEOUT_SECONDS = 3
+VERDICT_LABELS = {
+    "MACH DIEN TU": "MẠCH ĐIỆN TỬ",
+    "CO THE LA MACH": "CÓ THỂ LÀ MẠCH",
+    "KHONG PHAI MACH": "KHÔNG PHẢI MẠCH",
+}
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024
+
+
+@app.after_request
+def add_cors_headers(response):
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Accept"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    return response
+
+
+def should_send_open_lid(verdict, source):
+    global CAMERA_EWASTE_DETECTED, CAMERA_LAST_ANALYSIS_AT
+    with COMMAND_LOCK:
+        is_ewaste = verdict == "MACH DIEN TU"
+        should_open_lid = is_ewaste
+        if source == "camera":
+            now = time.monotonic()
+            if now - CAMERA_LAST_ANALYSIS_AT > CAMERA_DETECTION_TIMEOUT_SECONDS:
+                CAMERA_EWASTE_DETECTED = False
+            should_open_lid = is_ewaste and not CAMERA_EWASTE_DETECTED
+            CAMERA_EWASTE_DETECTED = is_ewaste
+            CAMERA_LAST_ANALYSIS_AT = now
+
+        return should_open_lid
+
+
+def send_esp32_command(command):
+    with DEVICE_LOCK:
+        telemetry = dict(DEVICE_TELEMETRY) if DEVICE_TELEMETRY else None
+    if telemetry is None:
+        raise RuntimeError("Chưa nhận telemetry để xác định địa chỉ ESP32.")
+    age_seconds = datetime.now(timezone.utc).timestamp() - telemetry["lastSeenEpoch"]
+    if age_seconds > DEVICE_ONLINE_TIMEOUT_SECONDS:
+        raise RuntimeError("ESP32 đang ngoại tuyến; không gửi được lệnh mở nắp.")
+
+    device_ip = telemetry.get("deviceIp")
+    if not device_ip:
+        raise RuntimeError("Firmware ESP32 chưa gửi địa chỉ IP trong telemetry.")
+
+    body = json.dumps({"command": command}).encode("utf-8")
+    request = Request(
+        f"http://{device_ip}/control",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=ESP32_CONTROL_TIMEOUT_SECONDS) as response:
+            status_code = response.getcode()
+            response_body = response.read().decode("utf-8")
+    except HTTPError as error:
+        detail = error.read().decode("utf-8", errors="replace")
+        raise RuntimeError(
+            f"ESP32 từ chối lệnh (HTTP {error.code}): {detail}"
+        ) from error
+    except (URLError, TimeoutError, OSError) as error:
+        raise RuntimeError(f"Không kết nối được ESP32 qua Wi-Fi: {error}") from error
+
+    if not 200 <= status_code < 300:
+        raise RuntimeError(f"ESP32 trả về HTTP {status_code}.")
+    try:
+        result = json.loads(response_body)
+    except json.JSONDecodeError as error:
+        raise RuntimeError("ESP32 trả về phản hồi JSON không hợp lệ.") from error
+    if not isinstance(result, dict) or result.get("status") != "ok":
+        raise RuntimeError("ESP32 chưa xác nhận lệnh mở nắp.")
+
+
+def current_model():
+    global MODEL, MODEL_SIGNATURE
+    with MODEL_LOCK:
+        try:
+            model_stat = os.stat(camera_python.MODEL_PATH)
+        except FileNotFoundError:
+            MODEL = None
+            MODEL_SIGNATURE = None
+            return None
+
+        signature = (model_stat.st_mtime_ns, model_stat.st_size)
+        if signature != MODEL_SIGNATURE:
+            MODEL = camera_python.load_model()
+            MODEL_SIGNATURE = signature
+        return MODEL
+
+
+@app.errorhandler(413)
+def request_too_large(_error):
+    return jsonify(error="Ảnh vượt quá giới hạn 10 MB."), 413
+
+
+@app.post("/api/telemetry")
+def receive_telemetry():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error="Dữ liệu telemetry phải là JSON hợp lệ."), 400
+
+    fill_percent = payload.get("fillPercent")
+    if fill_percent is not None and (
+        isinstance(fill_percent, bool)
+        or not isinstance(fill_percent, (int, float))
+        or not 0 <= fill_percent <= 100
+    ):
+        return jsonify(error="fillPercent phải là số từ 0 đến 100 hoặc null."), 400
+
+    lid_open = payload.get("lidOpen")
+    if not isinstance(lid_open, bool):
+        return jsonify(error="lidOpen phải là true hoặc false."), 400
+
+    device_ip = payload.get("deviceIp")
+    if device_ip is not None:
+        if not isinstance(device_ip, str):
+            return jsonify(error="deviceIp phải là địa chỉ IPv4 dạng chuỗi."), 400
+        try:
+            parsed_ip = ipaddress.ip_address(device_ip)
+        except ValueError:
+            return jsonify(error="deviceIp không phải địa chỉ IP hợp lệ."), 400
+        if parsed_ip.version != 4:
+            return jsonify(error="deviceIp phải là địa chỉ IPv4."), 400
+        device_ip = str(parsed_ip)
+
+    rssi = payload.get("rssi")
+    if isinstance(rssi, bool) or not isinstance(rssi, int) or not -127 <= rssi <= 0:
+        return jsonify(error="rssi phải là số nguyên từ -127 đến 0."), 400
+
+    now = datetime.now(timezone.utc)
+    global DEVICE_TELEMETRY
+    with DEVICE_LOCK:
+        previous = DEVICE_TELEMETRY or {}
+        history = list(previous.get("history", []))
+        if fill_percent is not None:
+            history.append(
+                {"timestamp": now.isoformat(), "fillPercent": round(fill_percent, 1)}
+            )
+        DEVICE_TELEMETRY = {
+            "fillPercent": round(fill_percent, 1) if fill_percent is not None else None,
+            "lidOpen": lid_open,
+            "rssi": rssi,
+            "deviceIp": device_ip,
+            "lastSeen": now.isoformat(),
+            "lastSeenEpoch": now.timestamp(),
+            "history": history[-1000:],
+        }
+
+    return jsonify(ok=True, lastSeen=now.isoformat()), 200
+
+
+@app.get("/api/telemetry")
+def get_telemetry():
+    with DEVICE_LOCK:
+        if DEVICE_TELEMETRY is None:
+            return jsonify(error="Thiết bị chưa gửi dữ liệu telemetry."), 503
+        result = dict(DEVICE_TELEMETRY)
+
+    result["online"] = (
+        datetime.now(timezone.utc).timestamp() - result.pop("lastSeenEpoch")
+        <= DEVICE_ONLINE_TIMEOUT_SECONDS
+    )
+    return jsonify(result)
+
+
+@app.get("/api/health")
+def health():
+    model = current_model()
+    sample_counts = {}
+    for label, folder in (
+        ("mach", camera_python.DIR_MACH),
+        ("khong_phai", camera_python.DIR_OTHER),
+    ):
+        try:
+            sample_counts[label] = sum(
+                name.lower().endswith((".jpg", ".jpeg", ".png"))
+                for name in os.listdir(folder)
+            )
+        except FileNotFoundError:
+            sample_counts[label] = 0
+
+    return jsonify(
+        status="ok",
+        modelLoaded=model is not None,
+        modelAccuracy=model.get("acc") if model else None,
+        sampleCounts=sample_counts,
+    )
+
+
+@app.post("/api/analyze")
+def analyze_image():
+    image_file = request.files.get("image")
+    if image_file is None or not image_file.filename:
+        return jsonify(error="Vui lòng chọn ảnh để phân tích."), 400
+
+    encoded_image = image_file.read()
+    if not encoded_image:
+        return jsonify(error="Tệp ảnh đang trống."), 400
+
+    image = cv2.imdecode(np.frombuffer(encoded_image, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        return jsonify(error="Không đọc được ảnh. Hãy chọn tệp JPG hoặc PNG hợp lệ."), 400
+
+    height, width = image.shape[:2]
+    if width < 16 or height < 16:
+        return jsonify(error="Ảnh quá nhỏ để phân tích. Hãy chọn ảnh tối thiểu 16 × 16 px."), 400
+    if width * height > MAX_IMAGE_PIXELS:
+        return jsonify(error="Kích thước ảnh quá lớn để phân tích."), 413
+
+    source = request.form.get("source", "upload")
+    if source == "camera":
+        image = cv2.resize(image, (camera_python.AW, camera_python.AH))
+    elif width > camera_python.AW:
+        resized_height = max(1, int(round(height * camera_python.AW / width)))
+        image = cv2.resize(image, (camera_python.AW, resized_height))
+
+    result = camera_python.classify(image)
+    try:
+        weights = {
+            "pcb": float(request.form.get("weightPcb", camera_python.W_PCB)),
+            "detail": float(request.form.get("weightDetail", camera_python.W_DET)),
+            "gold": float(request.form.get("weightGold", camera_python.W_GOLD)),
+        }
+        threshold_maybe = float(request.form.get("thresholdMaybe", camera_python.T_LOW))
+        threshold_board = float(request.form.get("thresholdBoard", camera_python.T_HIGH))
+    except ValueError:
+        return jsonify(error="Thông số hiệu chỉnh phải là số hợp lệ."), 400
+
+    if any(not 0 <= weight <= 1 for weight in weights.values()):
+        return jsonify(error="Trọng số phải nằm trong khoảng 0 đến 1."), 400
+    if not 10 <= threshold_maybe <= 80 or not 30 <= threshold_board <= 95:
+        return jsonify(error="Ngưỡng phân loại nằm ngoài phạm vi cho phép."), 400
+    if threshold_board <= threshold_maybe:
+        threshold_board = threshold_maybe + 1
+
+    weight_sum = sum(weights.values())
+    if weight_sum == 0:
+        weight_sum = 1
+    pcb_score = min(1, result["pcb_pct"] / 100 / camera_python.PCB_FULL)
+    detail_score = min(1, result["det_pct"] / 100 / camera_python.DET_FULL)
+    gold_score = min(1, result["gold_pct"] / 100 / camera_python.GOLD_FULL)
+    legacy_score = 100 * (
+        weights["pcb"] * pcb_score
+        + weights["detail"] * detail_score
+        + weights["gold"] * gold_score
+    ) / weight_sum
+
+    model = current_model()
+    model_score = float(camera_python.predict_proba(model, result["feat"]) * 100) if model else None
+    mode = request.form.get("mode", "legacy")
+    if mode not in ("legacy", "model"):
+        return jsonify(error="Chế độ phân loại không hợp lệ."), 400
+    if mode == "model" and model_score is None:
+        return jsonify(error="Chưa có model đã huấn luyện để sử dụng."), 409
+
+    score = model_score if mode == "model" else legacy_score
+    if result["warn"] or score < threshold_maybe:
+        verdict = "KHONG PHAI MACH"
+    elif score < threshold_board:
+        verdict = "CO THE LA MACH"
+    else:
+        verdict = "MACH DIEN TU"
+
+    should_open_lid = should_send_open_lid(verdict, source)
+    lid_open_command_sent = False
+    lid_open_command_error = None
+    if should_open_lid:
+        try:
+            send_esp32_command("E_WASTE")
+            lid_open_command_sent = True
+        except RuntimeError as error:
+            lid_open_command_error = str(error)
+
+    return jsonify(
+        label=VERDICT_LABELS[verdict],
+        labelCode=verdict,
+        lidOpenCommandSent=lid_open_command_sent,
+        lidOpenCommandError=lid_open_command_error,
+        score=round(float(score), 1),
+        legacyScore=round(float(legacy_score), 1),
+        modelScore=round(model_score, 1) if model_score is not None else None,
+        modelLoaded=model is not None,
+        modelAccuracy=model.get("acc") if model else None,
+        warning=result["warn"] or None,
+        mode=mode,
+        image={"width": width, "height": height},
+        metrics={
+            "pcbPercent": round(float(result["pcb_pct"]), 1),
+            "goldPercent": round(float(result["gold_pct"]), 1),
+            "detailPercent": round(float(result["det_pct"]), 1),
+            "brightnessPercent": round(float(result["brightness"]), 1),
+            "sharpness": round(float(result["blur"]), 1),
+        },
+    )
+
+
+if __name__ == "__main__":
+    host = os.environ.get("CAMERA_API_HOST", "0.0.0.0")
+    port = int(os.environ.get("CAMERA_API_PORT", "5000"))
+    app.run(host=host, port=port, debug=False)
