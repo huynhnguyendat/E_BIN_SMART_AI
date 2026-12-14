@@ -8,7 +8,9 @@ import api
 from database import firestore as firestore_database
 from database.firestore import (
     EmailPasswordProviderNotEnabledError,
+    FirestoreUnavailableError,
     InvalidCredentialsError,
+    get_leaderboard,
     login_user,
 )
 from firebase_admin.exceptions import NotFoundError
@@ -118,6 +120,169 @@ class LoginRouteTests(unittest.TestCase):
         self.assertEqual(response.get_json()["error"], "Email hoặc mật khẩu không đúng.")
 
 
+class LeaderboardRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.client = api.app.test_client()
+
+    @patch("api.get_leaderboard")
+    def test_leaderboard_returns_public_user_scores(self, get_leaderboard_mock):
+        get_leaderboard_mock.return_value = [
+            {"name": "Nguyen Van A", "points": 120, "contributions": 12}
+        ]
+
+        response = self.client.get("/api/leaderboard")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.get_json()["users"],
+            [{"name": "Nguyen Van A", "points": 120, "contributions": 12}],
+        )
+
+    @patch("api.get_leaderboard", side_effect=FirestoreUnavailableError())
+    def test_leaderboard_reports_firestore_unavailable(self, _get_leaderboard):
+        response = self.client.get("/api/leaderboard")
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            response.get_json()["error"],
+            "Không thể tải bảng xếp hạng lúc này.",
+        )
+
+
+class BinSessionRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.client = api.app.test_client()
+        with api.BIN_SESSION_LOCK:
+            api.BIN_SESSIONS.clear()
+
+    @patch("api.send_esp32_command")
+    def test_start_sends_otp_to_device_without_returning_it(self, send_command):
+        response = self.client.post(
+            "/api/bin-sessions/start",
+            json={"address": "  E-Bin công viên A  "},
+        )
+
+        self.assertEqual(response.status_code, 201)
+        payload = response.get_json()
+        self.assertNotIn("otp", payload)
+        self.assertRegex(send_command.call_args.args[0], r"^OTP:\d{6}$")
+        self.assertEqual(payload["status"], "awaiting_otp")
+        self.assertEqual(
+            api.BIN_SESSIONS[payload["sessionId"]]["address"],
+            "E-Bin công viên A",
+        )
+
+    @patch("api.send_esp32_command")
+    def test_valid_otp_advances_session_and_requests_scan(self, send_command):
+        with api.BIN_SESSION_LOCK:
+            api.BIN_SESSIONS["session-test"] = {
+                "address": "E-Bin A",
+                "otp": "004219",
+                "attempts": 0,
+                "stage": "awaiting_otp",
+                "expiresAt": api.time.monotonic() + 60,
+            }
+
+        response = self.client.post(
+            "/api/bin-sessions/verify",
+            json={"sessionId": "session-test", "code": "004219"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["status"], "awaiting_scan")
+        send_command.assert_called_once_with("SCAN_ITEM")
+        self.assertEqual(api.BIN_SESSIONS["session-test"]["stage"], "awaiting_scan")
+        self.assertIsNone(api.BIN_SESSIONS["session-test"]["otp"])
+
+    @patch("api.send_esp32_command")
+    def test_wrong_otp_is_limited_and_expired_session_is_rejected(self, send_command):
+        with api.BIN_SESSION_LOCK:
+            api.BIN_SESSIONS["session-test"] = {
+                "address": "E-Bin A",
+                "otp": "004219",
+                "attempts": 0,
+                "stage": "awaiting_otp",
+                "expiresAt": api.time.monotonic() - 1,
+            }
+
+        expired = self.client.post(
+            "/api/bin-sessions/verify",
+            json={"sessionId": "session-test", "code": "004219"},
+        )
+
+        self.assertEqual(expired.status_code, 410)
+        send_command.assert_not_called()
+
+        with api.BIN_SESSION_LOCK:
+            api.BIN_SESSIONS["session-test"] = {
+                "address": "E-Bin A",
+                "otp": "004219",
+                "attempts": 0,
+                "stage": "awaiting_otp",
+                "expiresAt": api.time.monotonic() + 60,
+            }
+
+        for _ in range(api.BIN_SESSION_MAX_ATTEMPTS - 1):
+            response = self.client.post(
+                "/api/bin-sessions/verify",
+                json={"sessionId": "session-test", "code": "999999"},
+            )
+            self.assertEqual(response.status_code, 401)
+
+        blocked = self.client.post(
+            "/api/bin-sessions/verify",
+            json={"sessionId": "session-test", "code": "999999"},
+        )
+
+        self.assertEqual(blocked.status_code, 429)
+        send_command.assert_not_called()
+
+    @patch("api.send_esp32_command")
+    @patch("api.current_model", return_value=None)
+    @patch("api.camera_python.classify")
+    def test_guided_analysis_sends_allow_command_not_legacy_lid_command(
+        self, classify, _current_model, send_command
+    ):
+        classify.return_value = {
+            "warn": False,
+            "pcb_pct": 100,
+            "det_pct": 100,
+            "gold_pct": 100,
+            "feat": None,
+            "brightness": 50,
+            "blur": 100,
+        }
+        with api.BIN_SESSION_LOCK:
+            api.BIN_SESSIONS["session-test"] = {
+                "address": "E-Bin A",
+                "otp": None,
+                "attempts": 0,
+                "stage": "awaiting_scan",
+                "expiresAt": api.time.monotonic() + 60,
+            }
+        ok, encoded_image = api.cv2.imencode(
+            ".jpg",
+            api.np.zeros((16, 16, 3), dtype=api.np.uint8),
+        )
+        self.assertTrue(ok)
+
+        response = self.client.post(
+            "/api/analyze",
+            data={
+                "source": "guided",
+                "sessionId": "session-test",
+                "image": (BytesIO(encoded_image.tobytes()), "item.jpg"),
+            },
+            content_type="multipart/form-data",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.get_json()["itemApproved"])
+        self.assertTrue(response.get_json()["deviceCommandSent"])
+        send_command.assert_called_once_with("ALLOW_ITEM")
+        self.assertEqual(api.BIN_SESSIONS["session-test"]["stage"], "approved")
+
+
 class FirestoreProfileTests(unittest.TestCase):
     @patch("database.firestore._firebase_app", return_value=object())
     @patch("database.firestore.auth.create_user")
@@ -144,6 +309,44 @@ class FirestoreProfileTests(unittest.TestCase):
         self.assertEqual(profile["contributions"], 0)
         self.assertIs(profile["createdAt"], firestore_database.firestore.SERVER_TIMESTAMP)
         self.assertNotIn("password", profile)
+
+    @patch("database.firestore._firebase_app", return_value=object())
+    @patch("database.firestore.firestore.client")
+    def test_leaderboard_orders_users_and_omits_private_fields(
+        self, firestore_client, _firebase_app
+    ):
+        top_profile = Mock()
+        top_profile.to_dict.return_value = {
+            "name": "  Nguyen Van A  ",
+            "email": "private@example.com",
+            "points": 120,
+            "contributions": 12,
+        }
+        unranked_profile = Mock()
+        unranked_profile.to_dict.return_value = {
+            "name": " ",
+            "points": "invalid",
+            "contributions": False,
+        }
+        user_query = firestore_client.return_value.collection.return_value.where.return_value
+        query = user_query.order_by.return_value
+        query.limit.return_value.stream.return_value = [top_profile, unranked_profile]
+
+        result = get_leaderboard()
+
+        self.assertEqual(
+            result,
+            [
+                {"name": "Nguyen Van A", "points": 120, "contributions": 12},
+                {"name": "Người dùng E-Bin", "points": 0, "contributions": 0},
+            ],
+        )
+        firestore_client.return_value.collection.return_value.where.assert_called_once_with(
+            "role", "==", "user"
+        )
+        user_query.order_by.assert_called_once_with(
+            "points", direction=firestore_database.firestore.Query.DESCENDING
+        )
 
     @patch("database.firestore._firebase_app", return_value=object())
     @patch(

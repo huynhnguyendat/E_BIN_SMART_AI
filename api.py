@@ -4,6 +4,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import time
 from datetime import datetime, timezone
 from threading import Lock
@@ -21,6 +22,7 @@ from database.firestore import (
     FirestoreUnavailableError,
     InvalidCredentialsError,
     UserAlreadyRegisteredError,
+    get_leaderboard,
     login_user,
     register_user,
 )
@@ -34,6 +36,10 @@ DEVICE_LOCK = Lock()
 DEVICE_TELEMETRY = None
 DEVICE_ONLINE_TIMEOUT_SECONDS = 15
 COMMAND_LOCK = Lock()
+BIN_SESSION_LOCK = Lock()
+BIN_SESSIONS = {}
+BIN_SESSION_TTL_SECONDS = 300
+BIN_SESSION_MAX_ATTEMPTS = 5
 CAMERA_EWASTE_DETECTED = False
 CAMERA_LAST_ANALYSIS_AT = 0.0
 CAMERA_DETECTION_TIMEOUT_SECONDS = 5.0
@@ -259,6 +265,114 @@ def login():
     return jsonify(ok=True, **user), 200
 
 
+@app.get("/api/leaderboard")
+def leaderboard():
+    try:
+        users = get_leaderboard()
+    except FirestoreUnavailableError:
+        app.logger.exception("Firebase leaderboard request failed")
+        return jsonify(error="Không thể tải bảng xếp hạng lúc này."), 503
+
+    return jsonify(users=users), 200
+
+
+@app.post("/api/bin-sessions/start")
+def start_bin_session():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error="Dữ liệu sử dụng thùng phải là JSON hợp lệ."), 400
+
+    address = payload.get("address")
+    if not isinstance(address, str) or not 1 <= len(address.strip()) <= 160:
+        return jsonify(error="Địa chỉ thùng phải từ 1 đến 160 ký tự."), 400
+    address = address.strip()
+
+    otp = f"{secrets.randbelow(1_000_000):06d}"
+    try:
+        send_esp32_command(f"OTP:{otp}")
+    except RuntimeError as error:
+        return jsonify(error=str(error)), 503
+
+    now = time.monotonic()
+    session_id = secrets.token_urlsafe(24)
+    with BIN_SESSION_LOCK:
+        expired_sessions = [
+            key
+            for key, session in BIN_SESSIONS.items()
+            if session["expiresAt"] <= now
+        ]
+        for key in expired_sessions:
+            del BIN_SESSIONS[key]
+        BIN_SESSIONS[session_id] = {
+            "address": address,
+            "otp": otp,
+            "attempts": 0,
+            "stage": "awaiting_otp",
+            "expiresAt": now + BIN_SESSION_TTL_SECONDS,
+        }
+
+    return jsonify(
+        sessionId=session_id,
+        status="awaiting_otp",
+        expiresInSeconds=BIN_SESSION_TTL_SECONDS,
+    ), 201
+
+
+@app.post("/api/bin-sessions/verify")
+def verify_bin_session():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error="Dữ liệu xác nhận OTP phải là JSON hợp lệ."), 400
+
+    session_id = payload.get("sessionId")
+    code = payload.get("code")
+    if not isinstance(session_id, str) or not 1 <= len(session_id) <= 128:
+        return jsonify(error="Phiên sử dụng thùng không hợp lệ."), 400
+    if not isinstance(code, str) or not re.fullmatch(r"\d{6}", code):
+        return jsonify(error="Mã OTP phải gồm đúng 6 chữ số."), 400
+
+    with BIN_SESSION_LOCK:
+        session = BIN_SESSIONS.get(session_id)
+        if session is None:
+            return jsonify(error="Không tìm thấy phiên sử dụng thùng. Hãy bắt đầu lại."), 404
+        if session["expiresAt"] <= time.monotonic():
+            session["stage"] = "expired"
+            session["otp"] = None
+            return jsonify(error="Mã OTP đã hết hạn. Hãy bắt đầu lại."), 410
+        if session["stage"] != "awaiting_otp":
+            return jsonify(error="Phiên này không còn chờ xác nhận OTP."), 409
+        if code != session["otp"]:
+            session["attempts"] += 1
+            attempts_remaining = BIN_SESSION_MAX_ATTEMPTS - session["attempts"]
+            if attempts_remaining <= 0:
+                session["stage"] = "expired"
+                session["otp"] = None
+                return jsonify(error="Đã nhập sai OTP quá số lần cho phép. Hãy bắt đầu lại."), 429
+            return jsonify(
+                error="Mã OTP chưa chính xác.",
+                attemptsRemaining=attempts_remaining,
+            ), 401
+        session["stage"] = "verifying"
+
+    try:
+        send_esp32_command("SCAN_ITEM")
+    except RuntimeError as error:
+        with BIN_SESSION_LOCK:
+            session = BIN_SESSIONS.get(session_id)
+            if session and session["stage"] == "verifying":
+                session["stage"] = "awaiting_otp"
+        return jsonify(error=str(error)), 503
+
+    with BIN_SESSION_LOCK:
+        session = BIN_SESSIONS.get(session_id)
+        if session is None or session["stage"] != "verifying":
+            return jsonify(error="Phiên sử dụng thùng đã hết hạn. Hãy bắt đầu lại."), 410
+        session["stage"] = "awaiting_scan"
+        session["otp"] = None
+
+    return jsonify(status="awaiting_scan"), 200
+
+
 @app.get("/api/telemetry")
 def get_telemetry():
     with DEVICE_LOCK:
@@ -299,6 +413,21 @@ def health():
 
 @app.post("/api/analyze")
 def analyze_image():
+    source = request.form.get("source", "upload")
+    guided_session_id = request.form.get("sessionId") if source == "guided" else None
+    if source == "guided":
+        if not guided_session_id:
+            return jsonify(error="Thiếu phiên sử dụng thùng."), 400
+        with BIN_SESSION_LOCK:
+            session = BIN_SESSIONS.get(guided_session_id)
+            if session is None:
+                return jsonify(error="Không tìm thấy phiên sử dụng thùng."), 404
+            if session["expiresAt"] <= time.monotonic():
+                session["stage"] = "expired"
+                return jsonify(error="Phiên sử dụng thùng đã hết hạn. Hãy bắt đầu lại."), 410
+            if session["stage"] != "awaiting_scan":
+                return jsonify(error="Phiên này chưa sẵn sàng để quét vật thể."), 409
+
     image_file = request.files.get("image")
     if image_file is None or not image_file.filename:
         return jsonify(error="Vui lòng chọn ảnh để phân tích."), 400
@@ -317,7 +446,6 @@ def analyze_image():
     if width * height > MAX_IMAGE_PIXELS:
         return jsonify(error="Kích thước ảnh quá lớn để phân tích."), 413
 
-    source = request.form.get("source", "upload")
     if source == "camera":
         image = cv2.resize(image, (camera_python.AW, camera_python.AH))
     elif width > camera_python.AW:
@@ -371,10 +499,28 @@ def analyze_image():
     else:
         verdict = "MACH DIEN TU"
 
+    is_guided_scan = source == "guided"
+    item_approved = verdict == "MACH DIEN TU"
     should_open_lid = should_send_open_lid(verdict, source)
     lid_open_command_sent = False
+    device_command_sent = False
     lid_open_command_error = None
-    if should_open_lid:
+    if is_guided_scan:
+        command = "ALLOW_ITEM" if item_approved else "ITEM_REJECTED"
+        try:
+            send_esp32_command(command)
+            device_command_sent = True
+            lid_open_command_sent = item_approved
+        except RuntimeError as error:
+            lid_open_command_error = str(error)
+
+        with BIN_SESSION_LOCK:
+            session = BIN_SESSIONS.get(guided_session_id)
+            if session is not None:
+                session["stage"] = (
+                    "approved" if item_approved and device_command_sent else "awaiting_scan"
+                )
+    elif should_open_lid:
         try:
             send_esp32_command("E_WASTE")
             lid_open_command_sent = True
@@ -384,6 +530,8 @@ def analyze_image():
     return jsonify(
         label=VERDICT_LABELS[verdict],
         labelCode=verdict,
+        itemApproved=item_approved if is_guided_scan else None,
+        deviceCommandSent=device_command_sent if is_guided_scan else None,
         lidOpenCommandSent=lid_open_command_sent,
         lidOpenCommandError=lid_open_command_error,
         score=round(float(score), 1),
