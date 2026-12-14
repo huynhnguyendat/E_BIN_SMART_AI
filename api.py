@@ -3,6 +3,7 @@
 import ipaddress
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone
 from threading import Lock
@@ -14,6 +15,15 @@ import numpy as np
 from flask import Flask, jsonify, request
 
 import camera_python
+from database.firestore import (
+    EmailPasswordProviderNotEnabledError,
+    FirebaseAuthenticationSetupError,
+    FirestoreUnavailableError,
+    InvalidCredentialsError,
+    UserAlreadyRegisteredError,
+    login_user,
+    register_user,
+)
 
 
 MAX_IMAGE_PIXELS = 30_000_000
@@ -180,6 +190,73 @@ def receive_telemetry():
         }
 
     return jsonify(ok=True, lastSeen=now.isoformat()), 200
+
+
+@app.post("/api/register")
+def register():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error="Dữ liệu đăng ký phải là JSON hợp lệ."), 400
+
+    name = payload.get("name")
+    email = payload.get("email")
+    password = payload.get("password")
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 60:
+        return jsonify(error="Họ tên phải từ 1 đến 60 ký tự."), 400
+    if not isinstance(email, str):
+        return jsonify(error="Email không hợp lệ."), 400
+    email = email.strip().lower()
+    if len(email) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        return jsonify(error="Email không hợp lệ."), 400
+    if not isinstance(password, str) or not 8 <= len(password) <= 4096:
+        return jsonify(error="Mật khẩu phải có từ 8 đến 4096 ký tự."), 400
+
+    try:
+        user = register_user(
+            name=name.strip(),
+            email=email,
+            password=password,
+        )
+    except UserAlreadyRegisteredError as error:
+        return jsonify(error=str(error)), 409
+    except EmailPasswordProviderNotEnabledError as error:
+        app.logger.error("Firebase Email/Password sign-in provider is not enabled.")
+        return jsonify(error=str(error)), 503
+    except FirestoreUnavailableError:
+        app.logger.exception("Firebase registration failed")
+        return jsonify(error="Không thể lưu tài khoản vào Firebase lúc này."), 503
+
+    return jsonify(ok=True, **user), 201
+
+
+@app.post("/api/login")
+def login():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error="Dữ liệu đăng nhập phải là JSON hợp lệ."), 400
+
+    email = payload.get("email")
+    password = payload.get("password")
+    if not isinstance(email, str):
+        return jsonify(error="Email không hợp lệ."), 400
+    email = email.strip().lower()
+    if len(email) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        return jsonify(error="Email không hợp lệ."), 400
+    if not isinstance(password, str) or not password:
+        return jsonify(error="Vui lòng nhập mật khẩu."), 400
+
+    try:
+        user = login_user(email=email, password=password)
+    except InvalidCredentialsError:
+        return jsonify(error="Email hoặc mật khẩu không đúng."), 401
+    except FirebaseAuthenticationSetupError as error:
+        app.logger.error("Firebase Authentication login configuration is missing.")
+        return jsonify(error=str(error)), 503
+    except FirestoreUnavailableError:
+        app.logger.exception("Firebase login failed")
+        return jsonify(error="Không thể đăng nhập bằng Firebase lúc này."), 503
+
+    return jsonify(ok=True, **user), 200
 
 
 @app.get("/api/telemetry")

@@ -6,3 +6,5 @@ venv/
 env/
 .env
 dataset/
+database/key.json
+/key.json
