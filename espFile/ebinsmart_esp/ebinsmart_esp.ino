@@ -10,7 +10,7 @@
 // Cấu hình Wi-Fi và địa chỉ LAN của máy tính đang chạy pc-camera/api.py.
 const char* wifiSsid = "Nguyen Dat";
 const char* wifiPassword = "24092009";
-const char* telemetryUrl = "http://192.168.1.2:5174/api/telemetry"; // Cap nhat IP neu dia chi LAN cua may tinh thay doi.
+const char* telemetryUrl = "http://192.168.1.2:5000/api/telemetry"; // Cap nhat IP neu dia chi LAN cua may tinh thay doi.
 
 // ESP32 DevKit V1 38 chân: dùng số GPIO in trên bo, không phải số thứ tự chân header.
 // OLED I2C: SDA=GPIO21, SCL=GPIO22.
@@ -35,6 +35,10 @@ const int trig2Pin = 5;
 const int echo2Pin = 18;
 
 Servo lidServo;
+int servoCurrentAngle = 0;
+int servoTargetAngle = 0;
+unsigned long lastServoStep = 0;
+const unsigned long servoStepInterval = 15;
 
 // --- BIẾN TRẠNG THÁI & ĐIỂM SỐ ---
 int score = 0;
@@ -51,12 +55,34 @@ bool handWasNear = false;
 bool handHoldingLidOpen = false;
 bool electronicItemAwaitingHand = false;
 bool wifiConnectedReported = false;
+bool guidedFlowActive = false;
+unsigned long guidedFlowUpdatedAt = 0;
+const unsigned long guidedFlowTimeout = 300000;
 
 float trashLevelPct = 0;
 bool hasTrashReading = false;
 const float binHeightCm = 30.0; // Chiều cao thùng (cm) - chỉnh theo thùng thực tế
 String statusText = "San sang";
 String serialBuffer = "";
+
+void moveLidServoTo(int targetAngle) {
+  servoTargetAngle = constrain(targetAngle, 0, 90);
+}
+
+void updateLidServo() {
+  if (servoCurrentAngle == servoTargetAngle) return;
+
+  unsigned long now = millis();
+  if (now - lastServoStep < servoStepInterval) return;
+  lastServoStep = now;
+
+  servoCurrentAngle += servoTargetAngle > servoCurrentAngle ? 1 : -1;
+  lidServo.write(servoCurrentAngle);
+  if (servoCurrentAngle == servoTargetAngle &&
+      servoTargetAngle == 90 && isLidOpen) {
+    lidOpenStart = now;
+  }
+}
 
 float readDistanceCm(int trigPin, int echoPin) {
   digitalWrite(trigPin, LOW);
@@ -124,7 +150,7 @@ void openLidForEWaste() {
   score += 1;
   statusText = "Dung do dien tu (+1)";
   setIndicatorLed(true);
-  lidServo.write(90); // Mở nắp 90 độ
+  moveLidServoTo(90);
   isLidOpen = true;
   lidOpenStart = millis();
 
@@ -138,7 +164,7 @@ void queueLidOpeningForEWaste() {
   if (isLidOpen) return;
 
   electronicItemAwaitingHand = true;
-  statusText = "Dung do dien tu - Cho tay";
+  statusText = "Dat tay mo nap";
   setIndicatorLed(true);
   Serial.println("Da nhan dien do dien tu, dang cho cam bien sieu am thay tay.");
 }
@@ -163,7 +189,39 @@ void handleOpenLidRequest() {
   }
 
   String command = doc["command"] | "";
-  if (command != "E_WASTE") {
+  if (command.startsWith("OTP:")) {
+    String code = command.substring(4);
+    bool validCode = code.length() == 6;
+    for (unsigned int i = 0; i < code.length(); i++) {
+      if (!isDigit(code[i])) {
+        validCode = false;
+        break;
+      }
+    }
+    if (!validCode) {
+      controlServer.send(
+        400, "application/json",
+        "{\"status\":\"error\",\"message\":\"OTP must contain 6 digits\"}"
+      );
+      return;
+    }
+    electronicItemAwaitingHand = false;
+    guidedFlowActive = true;
+    guidedFlowUpdatedAt = millis();
+    statusText = "OTP " + code;
+  } else if (command == "SCAN_ITEM") {
+    guidedFlowActive = true;
+    guidedFlowUpdatedAt = millis();
+    statusText = "Quet vat the";
+  } else if (command == "ALLOW_ITEM") {
+    guidedFlowActive = true;
+    guidedFlowUpdatedAt = millis();
+    queueLidOpeningForEWaste();
+  } else if (command == "ITEM_REJECTED") {
+    guidedFlowActive = true;
+    guidedFlowUpdatedAt = millis();
+    rejectInvalidItem("Khong phai do dien tu");
+  } else if (command != "E_WASTE") {
     controlServer.send(
       400, "application/json",
       "{\"status\":\"error\",\"message\":\"Unknown command\"}"
@@ -171,8 +229,13 @@ void handleOpenLidRequest() {
     return;
   }
 
-  queueLidOpeningForEWaste();
-  Serial.println("Nhan lenh HTTP: cho tay de mo nap rac dien tu.");
+  if (command == "E_WASTE") {
+    queueLidOpeningForEWaste();
+    Serial.println("Nhan lenh HTTP: cho tay de mo nap rac dien tu.");
+  } else {
+    Serial.print("Nhan lenh HTTP: ");
+    Serial.println(command);
+  }
   controlServer.send(200, "application/json", "{\"status\":\"ok\"}");
 }
 
@@ -181,7 +244,7 @@ void rejectInvalidItem(const String& reason) {
   statusText = reason;
   setIndicatorLed(false);
   if (!isLidOpen) {
-    lidServo.write(0); // Giữ đóng nắp
+    moveLidServoTo(0);
   }
 }
 
@@ -266,6 +329,7 @@ void setup() {
 
 void loop() {
   controlServer.handleClient();
+  updateLidServo();
 
   if (WiFi.status() == WL_CONNECTED && !wifiConnectedReported) {
     Serial.print("Wi-Fi da ket noi, IP ESP32: ");
@@ -334,10 +398,19 @@ void loop() {
       Serial.println("Sieu am muc rac: khong nhan duoc tin hieu");
     }
 
+    if (guidedFlowActive && !isLidOpen &&
+        millis() - guidedFlowUpdatedAt >= guidedFlowTimeout) {
+      guidedFlowActive = false;
+      electronicItemAwaitingHand = false;
+      statusText = trashLevelPct >= 85.0f ? "CANH BAO: Rac day!" : "San sang";
+    }
+
     if (trashLevelPct >= 85.0f) {
       digitalWrite(buzzerPin, HIGH);
       digitalWrite(redLedPin, HIGH);
-      statusText = "CANH BAO: Rac day!";
+      if (!guidedFlowActive) {
+        statusText = "CANH BAO: Rac day!";
+      }
     } else if (!isLidOpen && trashLevelPct < 85.0f) {
       digitalWrite(buzzerPin, LOW);
     }
@@ -353,8 +426,9 @@ void loop() {
   // Bắt đầu đếm thời gian đóng nắp sau khi tay rời khỏi vùng cảm biến.
   if (isLidOpen && !handHoldingLidOpen &&
       millis() - lidOpenStart >= lidOpenDuration) {
-    lidServo.write(0);
+    moveLidServoTo(0);
     isLidOpen = false;
+    guidedFlowActive = false;
     digitalWrite(greenLedPin, LOW);
     statusText = "San sang";
   }

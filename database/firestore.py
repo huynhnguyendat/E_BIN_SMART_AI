@@ -223,3 +223,45 @@ def login_user(email, password):
         "role": role,
         "token": token,
     }
+
+
+def get_leaderboard(limit=100):
+    """Return public ranking fields for users with the most points."""
+    app = _firebase_app()
+    try:
+        profiles = list(
+            firestore.client(app=app)
+            .collection("users")
+            .where("role", "==", "user")
+            .order_by("points", direction=firestore.Query.DESCENDING)
+            .limit(limit)
+            .stream()
+        )
+    except (FirebaseError, GoogleAPIError, OSError) as error:
+        raise FirestoreUnavailableError(
+            "Không đọc được bảng xếp hạng từ Firestore."
+        ) from error
+
+    leaderboard = []
+    for profile_snapshot in profiles:
+        profile = profile_snapshot.to_dict() or {}
+        points = profile.get("points", 0)
+        contributions = profile.get("contributions", 0)
+        if isinstance(points, bool) or not isinstance(points, int):
+            points = 0
+        if isinstance(contributions, bool) or not isinstance(contributions, int):
+            contributions = 0
+        name = profile.get("name")
+        leaderboard.append(
+            {
+                "name": (
+                    name.strip()
+                    if isinstance(name, str) and name.strip()
+                    else "Người dùng E-Bin"
+                ),
+                "points": points,
+                "contributions": contributions,
+            }
+        )
+
+    return leaderboard
