@@ -5,13 +5,19 @@ Firestore for user profiles. In Firebase Console, open **Authentication >
 Sign-in method** (or **Sign-in providers**), enable **Email/Password**, and
 create a Firestore database in the same Firebase project.
 
-By default, the API reads the service-account JSON from `database/key.json`.
-For deployment, set `GOOGLE_APPLICATION_CREDENTIALS` to the service-account
-file path instead. Keep service-account files out of source control.
+Set the Firebase configuration in `ebinsmartAI/.env` (copy `.env.example`):
 
-Firebase login also requires the project's Web API key. Set the
-`FIREBASE_WEB_API_KEY` environment variable from Firebase Console's
-**Project settings > General > Web API Key** before starting the API.
+- `GOOGLE_APPLICATION_CREDENTIALS` points to the service-account JSON. The
+  local default is `database/key.json`; relative paths are resolved from the
+  `ebinsmartAI` directory.
+- `FIREBASE_WEB_API_KEY` is the project's Web API key from Firebase Console >
+  **Project settings > General**.
+
+The API loads `.env` automatically. Keep `.env` and service-account files out
+of source control. For deployment, provide the same variables through the
+deployment environment instead.
+
+Firebase Authentication requires the **Email/Password** provider to be enabled.
 
 `POST /api/register` creates a Firebase Authentication account and stores a
 `users/{uid}` document with `name`, `email`, `role`, `points: 0`,
