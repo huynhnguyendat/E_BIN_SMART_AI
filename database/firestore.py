@@ -11,8 +11,12 @@ from urllib.request import Request, urlopen
 import firebase_admin
 from firebase_admin import auth, credentials, firestore
 from firebase_admin.exceptions import FirebaseError, NotFoundError
+from dotenv import load_dotenv
 from google.api_core.exceptions import GoogleAPIError
 
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(PROJECT_ROOT / ".env")
 
 _APP_LOCK = Lock()
 
@@ -43,14 +47,17 @@ def _firebase_app():
     except ValueError:
         pass
 
-    credential_path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+    credential_path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
     if not credential_path:
         credential_path = str(Path(__file__).with_name("key.json"))
     credential_path = Path(credential_path).expanduser()
+    if not credential_path.is_absolute():
+        credential_path = PROJECT_ROOT / credential_path
     if not credential_path.is_file():
         raise FirestoreUnavailableError(
             "Firebase credentials are missing. Configure "
-            "GOOGLE_APPLICATION_CREDENTIALS or place key.json in database/."
+            "GOOGLE_APPLICATION_CREDENTIALS in ebinsmartAI/.env or place "
+            "key.json in database/."
         )
 
     with _APP_LOCK:

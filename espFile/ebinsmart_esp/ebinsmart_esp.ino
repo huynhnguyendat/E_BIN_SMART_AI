@@ -31,8 +31,8 @@ const int trig1Pin = 4;
 const int echo1Pin = 25;
 
 // Siêu âm 2 (Đo mức rác)
-const int trig2Pin = 5;
-const int echo2Pin = 18;
+const int trig2Pin = 32;
+const int echo2Pin = 33;
 
 Servo lidServo;
 int servoCurrentAngle = 0;
