@@ -34,6 +34,7 @@ MODEL_SIGNATURE = None
 MODEL_LOCK = Lock()
 DEVICE_LOCK = Lock()
 DEVICE_TELEMETRY = None
+LEVEL_SENSOR_TELEMETRY = None
 DEVICE_ONLINE_TIMEOUT_SECONDS = 15
 COMMAND_LOCK = Lock()
 BIN_SESSION_LOCK = Lock()
@@ -148,6 +149,10 @@ def receive_telemetry():
     if not isinstance(payload, dict):
         return jsonify(error="Dữ liệu telemetry phải là JSON hợp lệ."), 400
 
+    device_id = payload.get("deviceId", "main")
+    if device_id not in ("main", "fill_sensor"):
+        return jsonify(error="deviceId không hợp lệ."), 400
+
     fill_percent = payload.get("fillPercent")
     if fill_percent is not None and (
         isinstance(fill_percent, bool)
@@ -156,9 +161,13 @@ def receive_telemetry():
     ):
         return jsonify(error="fillPercent phải là số từ 0 đến 100 hoặc null."), 400
 
-    lid_open = payload.get("lidOpen")
-    if not isinstance(lid_open, bool):
-        return jsonify(error="lidOpen phải là true hoặc false."), 400
+    if device_id == "fill_sensor":
+        if "fillPercent" not in payload:
+            return jsonify(error="Cảm biến mức rác phải gửi fillPercent."), 400
+    else:
+        lid_open = payload.get("lidOpen")
+        if not isinstance(lid_open, bool):
+            return jsonify(error="lidOpen phải là true hoặc false."), 400
 
     device_ip = payload.get("deviceIp")
     if device_ip is not None:
@@ -177,8 +186,25 @@ def receive_telemetry():
         return jsonify(error="rssi phải là số nguyên từ -127 đến 0."), 400
 
     now = datetime.now(timezone.utc)
-    global DEVICE_TELEMETRY
+    global DEVICE_TELEMETRY, LEVEL_SENSOR_TELEMETRY
     with DEVICE_LOCK:
+        if device_id == "fill_sensor":
+            previous = LEVEL_SENSOR_TELEMETRY or {}
+            history = list(previous.get("history", []))
+            if fill_percent is not None:
+                history.append(
+                    {"timestamp": now.isoformat(), "fillPercent": round(fill_percent, 1)}
+                )
+            LEVEL_SENSOR_TELEMETRY = {
+                "fillPercent": round(fill_percent, 1) if fill_percent is not None else None,
+                "rssi": rssi,
+                "deviceIp": device_ip,
+                "lastSeen": now.isoformat(),
+                "lastSeenEpoch": now.timestamp(),
+                "history": history[-1000:],
+            }
+            return jsonify(ok=True, lastSeen=now.isoformat()), 200
+
         previous = DEVICE_TELEMETRY or {}
         history = list(previous.get("history", []))
         if fill_percent is not None:
@@ -282,10 +308,21 @@ def start_bin_session():
     if not isinstance(payload, dict):
         return jsonify(error="Dữ liệu sử dụng thùng phải là JSON hợp lệ."), 400
 
+    purpose = payload.get("purpose", "user")
+    if purpose not in ("user", "collector"):
+        return jsonify(error="Mục đích sử dụng thùng không hợp lệ."), 400
+
     address = payload.get("address")
     if not isinstance(address, str) or not 1 <= len(address.strip()) <= 160:
         return jsonify(error="Địa chỉ thùng phải từ 1 đến 160 ký tự."), 400
     address = address.strip()
+
+    bin_id = payload.get("binId")
+    if purpose == "collector" and (
+        not isinstance(bin_id, str)
+        or not re.fullmatch(r"ebin-\d{2}", bin_id)
+    ):
+        return jsonify(error="Mã thùng thu gom không hợp lệ."), 400
 
     otp = f"{secrets.randbelow(1_000_000):06d}"
     try:
@@ -296,6 +333,14 @@ def start_bin_session():
     now = time.monotonic()
     session_id = secrets.token_urlsafe(24)
     with BIN_SESSION_LOCK:
+        if purpose == "collector":
+            for session in BIN_SESSIONS.values():
+                if session.get("purpose") == "collector" and session["stage"] not in (
+                    "completed",
+                    "expired",
+                ):
+                    session["stage"] = "cancelled"
+                    session["otp"] = None
         expired_sessions = [
             key
             for key, session in BIN_SESSIONS.items()
@@ -305,6 +350,8 @@ def start_bin_session():
             del BIN_SESSIONS[key]
         BIN_SESSIONS[session_id] = {
             "address": address,
+            "binId": bin_id,
+            "purpose": purpose,
             "otp": otp,
             "attempts": 0,
             "stage": "awaiting_otp",
@@ -355,7 +402,12 @@ def verify_bin_session():
         session["stage"] = "verifying"
 
     try:
-        send_esp32_command("SCAN_ITEM")
+        command = (
+            "COLLECTOR_READY"
+            if session.get("purpose") == "collector"
+            else "SCAN_ITEM"
+        )
+        send_esp32_command(command)
     except RuntimeError as error:
         with BIN_SESSION_LOCK:
             session = BIN_SESSIONS.get(session_id)
@@ -367,23 +419,188 @@ def verify_bin_session():
         session = BIN_SESSIONS.get(session_id)
         if session is None or session["stage"] != "verifying":
             return jsonify(error="Phiên sử dụng thùng đã hết hạn. Hãy bắt đầu lại."), 410
-        session["stage"] = "awaiting_scan"
+        session["stage"] = (
+            "awaiting_rfid"
+            if session.get("purpose") == "collector"
+            else "awaiting_scan"
+        )
         session["otp"] = None
 
-    return jsonify(status="awaiting_scan"), 200
+    return jsonify(status=session["stage"]), 200
+
+
+@app.post("/api/bin-sessions/skip-otp")
+def skip_collector_otp_for_test():
+    if os.environ.get("EBIN_ENABLE_COLLECTOR_OTP_BYPASS") != "1":
+        return jsonify(
+            error=(
+                "Đã tắt bỏ qua OTP. Chỉ bật "
+                "EBIN_ENABLE_COLLECTOR_OTP_BYPASS=1 khi kiểm thử tại chỗ."
+            )
+        ), 403
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error="Dữ liệu bỏ qua OTP phải là JSON hợp lệ."), 400
+
+    session_id = payload.get("sessionId")
+    if not isinstance(session_id, str) or not 1 <= len(session_id) <= 128:
+        return jsonify(error="Phiên thu gom không hợp lệ."), 400
+
+    with BIN_SESSION_LOCK:
+        session = BIN_SESSIONS.get(session_id)
+        if session is None:
+            return jsonify(error="Không tìm thấy phiên thu gom."), 404
+        if session.get("purpose") != "collector":
+            return jsonify(error="Chỉ phiên thu gom mới hỗ trợ bỏ qua OTP."), 403
+        if session["expiresAt"] <= time.monotonic():
+            session["stage"] = "expired"
+            session["otp"] = None
+            return jsonify(error="Phiên thu gom đã hết hạn."), 410
+        if session["stage"] != "awaiting_otp":
+            return jsonify(error="Phiên này không còn chờ xác nhận OTP."), 409
+        session["stage"] = "verifying"
+
+    try:
+        send_esp32_command("COLLECTOR_READY")
+    except RuntimeError as error:
+        with BIN_SESSION_LOCK:
+            session = BIN_SESSIONS.get(session_id)
+            if session and session["stage"] == "verifying":
+                session["stage"] = "awaiting_otp"
+        return jsonify(error=str(error)), 503
+
+    with BIN_SESSION_LOCK:
+        session = BIN_SESSIONS.get(session_id)
+        if session is None or session["stage"] != "verifying":
+            return jsonify(error="Phiên thu gom đã hết hạn. Hãy bắt đầu lại."), 410
+        session["stage"] = "awaiting_rfid"
+        session["otp"] = None
+
+    return jsonify(status="awaiting_rfid", bypassed=True), 200
+
+
+@app.get("/api/collector-access/poll")
+def poll_collector_access():
+    now = time.monotonic()
+    with BIN_SESSION_LOCK:
+        for session_id, session in reversed(list(BIN_SESSIONS.items())):
+            if session.get("purpose") != "collector":
+                continue
+            if session["expiresAt"] <= now:
+                session["stage"] = "expired"
+                session["otp"] = None
+                continue
+            if session["stage"] == "awaiting_rfid":
+                return jsonify(
+                    authorized=True,
+                    sessionId=session_id,
+                    binId=session["binId"],
+                    expiresInSeconds=max(
+                        0, int(session["expiresAt"] - now)
+                    ),
+                ), 200
+
+    return jsonify(authorized=False), 200
+
+
+@app.post("/api/collector-access/complete")
+def complete_collector_access():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error="Dữ liệu hoàn tất thu gom phải là JSON hợp lệ."), 400
+
+    session_id = payload.get("sessionId")
+    if not isinstance(session_id, str) or not 1 <= len(session_id) <= 128:
+        return jsonify(error="Phiên thu gom không hợp lệ."), 400
+
+    with BIN_SESSION_LOCK:
+        session = BIN_SESSIONS.get(session_id)
+        if session is None or session.get("purpose") != "collector":
+            return jsonify(error="Không tìm thấy phiên thu gom."), 404
+        if session["stage"] == "completed":
+            return jsonify(status="completed"), 200
+        if session["expiresAt"] <= time.monotonic():
+            session["stage"] = "expired"
+            return jsonify(error="Phiên thu gom đã hết hạn."), 410
+        if session["stage"] != "awaiting_rfid":
+            return jsonify(error="Phiên thu gom chưa được xác thực OTP."), 409
+        session["stage"] = "completed"
+
+    return jsonify(status="completed"), 200
 
 
 @app.get("/api/telemetry")
 def get_telemetry():
     with DEVICE_LOCK:
-        if DEVICE_TELEMETRY is None:
+        if DEVICE_TELEMETRY is None and LEVEL_SENSOR_TELEMETRY is None:
             return jsonify(error="Thiết bị chưa gửi dữ liệu telemetry."), 503
-        result = dict(DEVICE_TELEMETRY)
+        main_telemetry = dict(DEVICE_TELEMETRY) if DEVICE_TELEMETRY else None
+        sensor_telemetry = (
+            dict(LEVEL_SENSOR_TELEMETRY) if LEVEL_SENSOR_TELEMETRY else None
+        )
 
-    result["online"] = (
-        datetime.now(timezone.utc).timestamp() - result.pop("lastSeenEpoch")
-        <= DEVICE_ONLINE_TIMEOUT_SECONDS
+    now_epoch = datetime.now(timezone.utc).timestamp()
+    control_online = (
+        main_telemetry is not None
+        and now_epoch - main_telemetry["lastSeenEpoch"] <= DEVICE_ONLINE_TIMEOUT_SECONDS
     )
+    sensor_online = (
+        sensor_telemetry is not None
+        and now_epoch - sensor_telemetry["lastSeenEpoch"] <= DEVICE_ONLINE_TIMEOUT_SECONDS
+    )
+
+    result = (
+        dict(main_telemetry)
+        if main_telemetry is not None
+        else dict(sensor_telemetry)
+    )
+    if main_telemetry is None:
+        result["lidOpen"] = False
+        result["deviceIp"] = None
+    if sensor_telemetry is not None:
+        result["sensorRssi"] = sensor_telemetry["rssi"]
+        result["sensorIp"] = sensor_telemetry["deviceIp"]
+        result["fillLastSeen"] = sensor_telemetry["lastSeen"]
+        if (
+            (sensor_online and sensor_telemetry["fillPercent"] is not None)
+            or main_telemetry is None
+        ):
+            result["fillPercent"] = sensor_telemetry["fillPercent"]
+            result["history"] = sensor_telemetry["history"]
+    else:
+        result["sensorRssi"] = None
+        result["sensorIp"] = None
+        result["fillLastSeen"] = None
+
+    old_battery_fill = (
+        main_telemetry["fillPercent"] if main_telemetry is not None else None
+    )
+    circuit_fill = (
+        sensor_telemetry["fillPercent"] if sensor_telemetry is not None else None
+    )
+    result["oldBatteryFillPercent"] = old_battery_fill
+    result["electronicCircuitFillPercent"] = circuit_fill
+    result["oldBatteryHistory"] = (
+        main_telemetry["history"] if main_telemetry is not None else []
+    )
+    result["electronicCircuitHistory"] = (
+        sensor_telemetry["history"] if sensor_telemetry is not None else []
+    )
+    available_fill_levels = [
+        fill for fill in (old_battery_fill, circuit_fill) if fill is not None
+    ]
+    result["fillPercent"] = max(available_fill_levels) if available_fill_levels else None
+
+    latest_telemetry = max(
+        (telemetry for telemetry in (main_telemetry, sensor_telemetry) if telemetry),
+        key=lambda telemetry: telemetry["lastSeenEpoch"],
+    )
+    result["lastSeen"] = latest_telemetry["lastSeen"]
+    result["online"] = control_online or sensor_online
+    result["controlOnline"] = control_online
+    result["sensorOnline"] = sensor_online
+    result.pop("lastSeenEpoch", None)
     return jsonify(result)
 
 
