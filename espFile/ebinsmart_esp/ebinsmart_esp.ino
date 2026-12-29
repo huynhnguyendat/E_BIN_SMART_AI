@@ -209,6 +209,10 @@ void handleOpenLidRequest() {
     guidedFlowActive = true;
     guidedFlowUpdatedAt = millis();
     statusText = "OTP " + code;
+  } else if (command == "COLLECTOR_READY") {
+    electronicItemAwaitingHand = false;
+    guidedFlowActive = false;
+    statusText = "Quet the RFID";
   } else if (command == "SCAN_ITEM") {
     guidedFlowActive = true;
     guidedFlowUpdatedAt = millis();

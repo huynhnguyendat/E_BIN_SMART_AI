@@ -173,6 +173,106 @@ class BinSessionRouteTests(unittest.TestCase):
         )
 
     @patch("api.send_esp32_command")
+    def test_collector_session_enables_rfid_only_after_otp_and_completes(
+        self, send_command
+    ):
+        start = self.client.post(
+            "/api/bin-sessions/start",
+            json={
+                "purpose": "collector",
+                "binId": "ebin-03",
+                "address": "Công viên 29/3",
+            },
+        )
+
+        self.assertEqual(start.status_code, 201)
+        session_id = start.get_json()["sessionId"]
+        otp = api.BIN_SESSIONS[session_id]["otp"]
+        self.assertEqual(self.client.get("/api/collector-access/poll").get_json(), {
+            "authorized": False,
+        })
+
+        verify = self.client.post(
+            "/api/bin-sessions/verify",
+            json={"sessionId": session_id, "code": otp},
+        )
+
+        self.assertEqual(verify.status_code, 200)
+        self.assertEqual(verify.get_json()["status"], "awaiting_rfid")
+        send_command.assert_has_calls([
+            unittest.mock.call(f"OTP:{otp}"),
+            unittest.mock.call("COLLECTOR_READY"),
+        ])
+        access = self.client.get("/api/collector-access/poll").get_json()
+        self.assertTrue(access["authorized"])
+        self.assertEqual(access["sessionId"], session_id)
+        self.assertEqual(access["binId"], "ebin-03")
+
+        complete = self.client.post(
+            "/api/collector-access/complete",
+            json={"sessionId": session_id},
+        )
+
+        self.assertEqual(complete.status_code, 200)
+        self.assertEqual(complete.get_json()["status"], "completed")
+        self.assertEqual(
+            self.client.get("/api/collector-access/poll").get_json(),
+            {"authorized": False},
+        )
+
+    @patch("api.send_esp32_command")
+    def test_collector_start_rejects_missing_or_malformed_bin_id(self, send_command):
+        response = self.client.post(
+            "/api/bin-sessions/start",
+            json={
+                "purpose": "collector",
+                "binId": "not-a-bin",
+                "address": "Công viên 29/3",
+            },
+        )
+
+        self.assertEqual(response.status_code, 400)
+        send_command.assert_not_called()
+
+    @patch("api.send_esp32_command")
+    def test_collector_otp_skip_requires_test_flag_and_enables_rfid(self, send_command):
+        start = self.client.post(
+            "/api/bin-sessions/start",
+            json={
+                "purpose": "collector",
+                "binId": "ebin-03",
+                "address": "Công viên 29/3",
+            },
+        )
+        session_id = start.get_json()["sessionId"]
+        otp = api.BIN_SESSIONS[session_id]["otp"]
+
+        with patch.dict("os.environ", {"EBIN_ENABLE_COLLECTOR_OTP_BYPASS": "0"}):
+            disabled = self.client.post(
+                "/api/bin-sessions/skip-otp",
+                json={"sessionId": session_id},
+            )
+        self.assertEqual(disabled.status_code, 403)
+        self.assertEqual(api.BIN_SESSIONS[session_id]["stage"], "awaiting_otp")
+
+        with patch.dict("os.environ", {"EBIN_ENABLE_COLLECTOR_OTP_BYPASS": "1"}):
+            enabled = self.client.post(
+                "/api/bin-sessions/skip-otp",
+                json={"sessionId": session_id},
+            )
+
+        self.assertEqual(enabled.status_code, 200)
+        self.assertEqual(
+            enabled.get_json(),
+            {"status": "awaiting_rfid", "bypassed": True},
+        )
+        self.assertEqual(api.BIN_SESSIONS[session_id]["stage"], "awaiting_rfid")
+        send_command.assert_has_calls([
+            unittest.mock.call("OTP:" + otp),
+            unittest.mock.call("COLLECTOR_READY"),
+        ])
+
+    @patch("api.send_esp32_command")
     def test_valid_otp_advances_session_and_requests_scan(self, send_command):
         with api.BIN_SESSION_LOCK:
             api.BIN_SESSIONS["session-test"] = {
@@ -281,6 +381,56 @@ class BinSessionRouteTests(unittest.TestCase):
         self.assertTrue(response.get_json()["deviceCommandSent"])
         send_command.assert_called_once_with("ALLOW_ITEM")
         self.assertEqual(api.BIN_SESSIONS["session-test"]["stage"], "approved")
+
+
+class TelemetryRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.client = api.app.test_client()
+        with api.DEVICE_LOCK:
+            api.DEVICE_TELEMETRY = None
+            api.LEVEL_SENSOR_TELEMETRY = None
+
+    def tearDown(self):
+        with api.DEVICE_LOCK:
+            api.DEVICE_TELEMETRY = None
+            api.LEVEL_SENSOR_TELEMETRY = None
+
+    def test_fill_sensor_updates_level_without_replacing_control_device(self):
+        main_response = self.client.post(
+            "/api/telemetry",
+            json={
+                "fillPercent": 12.0,
+                "lidOpen": True,
+                "rssi": -60,
+                "deviceIp": "192.0.2.10",
+            },
+        )
+        sensor_response = self.client.post(
+            "/api/telemetry",
+            json={
+                "deviceId": "fill_sensor",
+                "fillPercent": 72.5,
+                "rssi": -50,
+                "deviceIp": "192.0.2.20",
+            },
+        )
+
+        self.assertEqual(main_response.status_code, 200)
+        self.assertEqual(sensor_response.status_code, 200)
+        telemetry = self.client.get("/api/telemetry").get_json()
+
+        self.assertEqual(telemetry["fillPercent"], 72.5)
+        self.assertEqual(telemetry["oldBatteryFillPercent"], 12.0)
+        self.assertEqual(telemetry["electronicCircuitFillPercent"], 72.5)
+        self.assertEqual(telemetry["oldBatteryHistory"][-1]["fillPercent"], 12.0)
+        self.assertEqual(
+            telemetry["electronicCircuitHistory"][-1]["fillPercent"], 72.5
+        )
+        self.assertEqual(telemetry["history"][-1]["fillPercent"], 72.5)
+        self.assertTrue(telemetry["lidOpen"])
+        self.assertEqual(telemetry["deviceIp"], "192.0.2.10")
+        self.assertTrue(telemetry["controlOnline"])
+        self.assertTrue(telemetry["sensorOnline"])
 
 
 class FirestoreProfileTests(unittest.TestCase):
