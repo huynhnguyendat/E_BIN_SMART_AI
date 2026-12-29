@@ -10,7 +10,7 @@
 // Cấu hình Wi-Fi và địa chỉ LAN của máy tính đang chạy pc-camera/api.py.
 const char* wifiSsid = "Nguyen Dat";
 const char* wifiPassword = "24092009";
-const char* telemetryUrl = "http://192.168.1.2:5000/api/telemetry"; // Cap nhat IP neu dia chi LAN cua may tinh thay doi.
+const char* telemetryUrl = "http://192.168.1.11:5000/api/telemetry"; // Cap nhat IP neu dia chi LAN cua may tinh thay doi.
 
 // ESP32 DevKit V1 38 chân: dùng số GPIO in trên bo, không phải số thứ tự chân header.
 // OLED I2C: SDA=GPIO21, SCL=GPIO22.
@@ -63,6 +63,7 @@ float trashLevelPct = 0;
 bool hasTrashReading = false;
 const float binHeightCm = 30.0; // Chiều cao thùng (cm) - chỉnh theo thùng thực tế
 String statusText = "San sang";
+String activeOtp = "";
 String serialBuffer = "";
 
 void moveLidServoTo(int targetAngle) {
@@ -147,6 +148,7 @@ void setIndicatorLed(bool validEWaste) {
 }
 
 void openLidForEWaste() {
+  activeOtp = "";
   score += 1;
   statusText = "Dung do dien tu (+1)";
   setIndicatorLed(true);
@@ -163,6 +165,7 @@ void openLidForEWaste() {
 void queueLidOpeningForEWaste() {
   if (isLidOpen) return;
 
+  activeOtp = "";
   electronicItemAwaitingHand = true;
   statusText = "Dat tay mo nap";
   setIndicatorLed(true);
@@ -208,16 +211,20 @@ void handleOpenLidRequest() {
     electronicItemAwaitingHand = false;
     guidedFlowActive = true;
     guidedFlowUpdatedAt = millis();
-    statusText = "OTP " + code;
+    activeOtp = code;
+    statusText = "Nhap ma OTP tren app";
   } else if (command == "SCAN_ITEM") {
+    activeOtp = "";
     guidedFlowActive = true;
     guidedFlowUpdatedAt = millis();
     statusText = "Quet vat the";
   } else if (command == "ALLOW_ITEM") {
+    activeOtp = "";
     guidedFlowActive = true;
     guidedFlowUpdatedAt = millis();
     queueLidOpeningForEWaste();
   } else if (command == "ITEM_REJECTED") {
+    activeOtp = "";
     guidedFlowActive = true;
     guidedFlowUpdatedAt = millis();
     rejectInvalidItem("Khong phai do dien tu");
@@ -281,11 +288,19 @@ void updateOLED() {
   display.print((int)trashLevelPct);
   display.println("%");
 
-  display.setCursor(0, 32);
-  display.println("Trang thai:");
+  if (activeOtp.length() == 6) {
+    display.setCursor(0, 32);
+    display.println("NHAP MA OTP TREN APP");
+    display.setTextSize(2);
+    display.setCursor(28, 44);
+    display.println(activeOtp);
+  } else {
+    display.setCursor(0, 32);
+    display.println("Trang thai:");
 
-  display.setCursor(0, 48);
-  display.println(statusText);
+    display.setCursor(0, 48);
+    display.println(statusText);
+  }
 
   display.display();
 }
@@ -401,6 +416,7 @@ void loop() {
     if (guidedFlowActive && !isLidOpen &&
         millis() - guidedFlowUpdatedAt >= guidedFlowTimeout) {
       guidedFlowActive = false;
+      activeOtp = "";
       electronicItemAwaitingHand = false;
       statusText = trashLevelPct >= 85.0f ? "CANH BAO: Rac day!" : "San sang";
     }
@@ -429,6 +445,7 @@ void loop() {
     moveLidServoTo(0);
     isLidOpen = false;
     guidedFlowActive = false;
+    activeOtp = "";
     digitalWrite(greenLedPin, LOW);
     statusText = "San sang";
   }

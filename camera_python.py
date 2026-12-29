@@ -348,10 +348,11 @@ def draw_overlay(frame, res, model, show_info):
 
 
 # ----------------------- MAIN -----------------------
-def pick_camera_index():
+def pick_camera_index(arguments=None):
     """Ưu tiên: index truyền tay > camera có tên chứa 'USB' > index 0."""
-    if len(sys.argv) > 1:
-        return int(sys.argv[1])
+    arguments = sys.argv[1:] if arguments is None else arguments
+    if arguments:
+        return int(arguments[0])
     try:
         from pygrabber.dshow_graph import FilterGraph
         names = FilterGraph().get_input_devices()

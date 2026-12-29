@@ -155,6 +155,34 @@ class BinSessionRouteTests(unittest.TestCase):
         with api.BIN_SESSION_LOCK:
             api.BIN_SESSIONS.clear()
 
+    @patch("api.start_server_camera", return_value=(False, "Webcam máy chủ chưa kết nối."))
+    def test_server_camera_status_reports_camera_errors(self, _start_camera):
+        response = self.client.get("/api/camera/status")
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            response.get_json()["error"],
+            "Webcam máy chủ chưa kết nối.",
+        )
+
+    @patch("api.latest_server_camera_frame", return_value=b"server-webcam-frame")
+    def test_server_camera_frame_returns_the_server_capture(self, _latest_frame):
+        response = self.client.get("/api/camera/frame")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "image/jpeg")
+        self.assertEqual(response.data, b"server-webcam-frame")
+
+    @patch("api.start_server_camera", return_value=(True, None))
+    @patch("api.latest_server_camera_frame", return_value=b"server-webcam-frame")
+    def test_server_camera_stream_serves_mjpeg_frames(self, _latest_frame, _start_camera):
+        response = self.client.get("/api/camera/stream", buffered=False)
+        try:
+            self.assertIn(b"multipart/x-mixed-replace", response.content_type.encode())
+            self.assertIn(b"--frame", next(response.response))
+        finally:
+            response.close()
+
     @patch("api.send_esp32_command")
     def test_start_sends_otp_to_device_without_returning_it(self, send_command):
         response = self.client.post(
@@ -237,11 +265,13 @@ class BinSessionRouteTests(unittest.TestCase):
         self.assertEqual(blocked.status_code, 429)
         send_command.assert_not_called()
 
+    @patch("api.camera_python.predict_proba", return_value=0.90)
     @patch("api.send_esp32_command")
-    @patch("api.current_model", return_value=None)
+    @patch("api.current_model", return_value={"acc": 72})
     @patch("api.camera_python.classify")
-    def test_guided_analysis_sends_allow_command_not_legacy_lid_command(
-        self, classify, _current_model, send_command
+    @patch("api.latest_server_camera_frame")
+    def test_guided_analysis_uses_trained_model_and_sends_allow_command(
+        self, server_frame, classify, _current_model, send_command, predict_proba
     ):
         classify.return_value = {
             "warn": False,
@@ -265,22 +295,76 @@ class BinSessionRouteTests(unittest.TestCase):
             api.np.zeros((16, 16, 3), dtype=api.np.uint8),
         )
         self.assertTrue(ok)
+        server_frame.return_value = encoded_image.tobytes()
 
         response = self.client.post(
             "/api/analyze",
             data={
                 "source": "guided",
                 "sessionId": "session-test",
-                "image": (BytesIO(encoded_image.tobytes()), "item.jpg"),
+                "mode": "model",
             },
             content_type="multipart/form-data",
         )
 
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.get_json()["itemApproved"])
-        self.assertTrue(response.get_json()["deviceCommandSent"])
+        payload = response.get_json()
+        self.assertEqual(payload["mode"], "model")
+        self.assertTrue(payload["modelLoaded"])
+        self.assertEqual(payload["modelAccuracy"], 72)
+        self.assertEqual(payload["modelScore"], 90.0)
+        self.assertTrue(payload["itemApproved"])
+        self.assertTrue(payload["deviceCommandSent"])
         send_command.assert_called_once_with("ALLOW_ITEM")
+        predict_proba.assert_called_once()
         self.assertEqual(api.BIN_SESSIONS["session-test"]["stage"], "approved")
+
+    @patch("api.send_esp32_command")
+    @patch("api.current_model", return_value=None)
+    @patch("api.camera_python.classify")
+    @patch("api.latest_server_camera_frame")
+    def test_guided_rejections_throttle_device_commands_during_live_scan(
+        self, server_frame, classify, _current_model, send_command
+    ):
+        classify.return_value = {
+            "warn": True,
+            "pcb_pct": 0,
+            "det_pct": 0,
+            "gold_pct": 0,
+            "feat": None,
+            "brightness": 50,
+            "blur": 100,
+        }
+        with api.BIN_SESSION_LOCK:
+            api.BIN_SESSIONS["session-test"] = {
+                "address": "E-Bin A",
+                "otp": None,
+                "attempts": 0,
+                "stage": "awaiting_scan",
+                "expiresAt": api.time.monotonic() + 60,
+                "lastRejectCommandAt": None,
+            }
+        ok, encoded_image = api.cv2.imencode(
+            ".jpg",
+            api.np.zeros((16, 16, 3), dtype=api.np.uint8),
+        )
+        self.assertTrue(ok)
+        server_frame.return_value = encoded_image.tobytes()
+
+        for _ in range(2):
+            response = self.client.post(
+                "/api/analyze",
+                data={
+                    "source": "guided",
+                    "sessionId": "session-test",
+                },
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertFalse(response.get_json()["itemApproved"])
+
+        send_command.assert_called_once_with("ITEM_REJECTED")
+        self.assertEqual(api.BIN_SESSIONS["session-test"]["stage"], "awaiting_scan")
 
 
 class FirestoreProfileTests(unittest.TestCase):
