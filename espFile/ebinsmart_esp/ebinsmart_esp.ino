@@ -211,8 +211,11 @@ void handleOpenLidRequest() {
     electronicItemAwaitingHand = false;
     guidedFlowActive = true;
     guidedFlowUpdatedAt = millis();
-    activeOtp = code;
-    statusText = "Nhap ma OTP tren app";
+    statusText = "OTP " + code;
+  } else if (command == "COLLECTOR_READY") {
+    electronicItemAwaitingHand = false;
+    guidedFlowActive = false;
+    statusText = "Quet the RFID";
   } else if (command == "SCAN_ITEM") {
     activeOtp = "";
     guidedFlowActive = true;
