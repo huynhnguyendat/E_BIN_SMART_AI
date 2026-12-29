@@ -7,13 +7,13 @@ import re
 import secrets
 import time
 from datetime import datetime, timezone
-from threading import Lock
+from threading import Lock, Thread
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import cv2
 import numpy as np
-from flask import Flask, jsonify, request
+from flask import Flask, Response, jsonify, request
 
 import camera_python
 from database.firestore import (
@@ -41,10 +41,18 @@ BIN_SESSION_LOCK = Lock()
 BIN_SESSIONS = {}
 BIN_SESSION_TTL_SECONDS = 300
 BIN_SESSION_MAX_ATTEMPTS = 5
+BIN_SESSION_REJECT_COMMAND_INTERVAL_SECONDS = 2
 CAMERA_EWASTE_DETECTED = False
 CAMERA_LAST_ANALYSIS_AT = 0.0
 CAMERA_DETECTION_TIMEOUT_SECONDS = 5.0
 ESP32_CONTROL_TIMEOUT_SECONDS = 3
+SERVER_CAMERA_LOCK = Lock()
+SERVER_CAMERA_START_LOCK = Lock()
+SERVER_CAMERA_THREAD = None
+SERVER_CAMERA_FRAME = None
+SERVER_CAMERA_FRAME_AT = None
+SERVER_CAMERA_ERROR = None
+SERVER_CAMERA_STARTED = False
 VERDICT_LABELS = {
     "MACH DIEN TU": "MẠCH ĐIỆN TỬ",
     "CO THE LA MACH": "CÓ THỂ LÀ MẠCH",
@@ -53,6 +61,99 @@ VERDICT_LABELS = {
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024
+
+
+def _capture_server_camera():
+    global SERVER_CAMERA_ERROR, SERVER_CAMERA_FRAME
+    global SERVER_CAMERA_FRAME_AT, SERVER_CAMERA_STARTED
+    while True:
+        try:
+            configured_index = os.environ.get("CAMERA_INDEX")
+            camera_index = (
+                int(configured_index)
+                if configured_index is not None
+                else camera_python.pick_camera_index([])
+            )
+        except ValueError:
+            with SERVER_CAMERA_LOCK:
+                SERVER_CAMERA_ERROR = "CAMERA_INDEX phải là số nguyên."
+            return
+
+        backend = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
+        capture = cv2.VideoCapture(camera_index, backend)
+        if not capture.isOpened():
+            capture.release()
+            with SERVER_CAMERA_LOCK:
+                SERVER_CAMERA_ERROR = (
+                    f"Không mở được webcam máy chủ (camera index {camera_index}). "
+                    "Hãy kiểm tra kết nối hoặc đặt CAMERA_INDEX."
+                )
+                SERVER_CAMERA_STARTED = True
+            time.sleep(2)
+            continue
+
+        capture.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        with SERVER_CAMERA_LOCK:
+            SERVER_CAMERA_ERROR = None
+            SERVER_CAMERA_STARTED = True
+
+        while True:
+            ok, frame = capture.read()
+            if not ok:
+                capture.release()
+                with SERVER_CAMERA_LOCK:
+                    SERVER_CAMERA_ERROR = "Mất tín hiệu webcam máy chủ; đang thử kết nối lại."
+                break
+
+            encoded_ok, encoded = cv2.imencode(
+                ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80]
+            )
+            if encoded_ok:
+                with SERVER_CAMERA_LOCK:
+                    SERVER_CAMERA_FRAME = encoded.tobytes()
+                    SERVER_CAMERA_FRAME_AT = time.monotonic()
+                    SERVER_CAMERA_ERROR = None
+
+        time.sleep(1)
+
+
+def start_server_camera():
+    global SERVER_CAMERA_THREAD
+    with SERVER_CAMERA_START_LOCK:
+        if SERVER_CAMERA_THREAD is None or not SERVER_CAMERA_THREAD.is_alive():
+            SERVER_CAMERA_THREAD = Thread(
+                target=_capture_server_camera,
+                name="server-webcam",
+                daemon=True,
+            )
+            SERVER_CAMERA_THREAD.start()
+
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        with SERVER_CAMERA_LOCK:
+            if (
+                SERVER_CAMERA_FRAME is not None
+                and SERVER_CAMERA_FRAME_AT is not None
+                and time.monotonic() - SERVER_CAMERA_FRAME_AT <= 2
+            ):
+                return True, None
+            if SERVER_CAMERA_STARTED and SERVER_CAMERA_ERROR:
+                return False, SERVER_CAMERA_ERROR
+        time.sleep(0.05)
+
+    with SERVER_CAMERA_LOCK:
+        return False, SERVER_CAMERA_ERROR or "Webcam máy chủ chưa gửi được hình ảnh."
+
+
+def latest_server_camera_frame():
+    with SERVER_CAMERA_LOCK:
+        if (
+            SERVER_CAMERA_FRAME_AT is None
+            or time.monotonic() - SERVER_CAMERA_FRAME_AT > 2
+        ):
+            return None
+        return SERVER_CAMERA_FRAME
 
 
 @app.after_request
@@ -68,7 +169,7 @@ def should_send_open_lid(verdict, source):
     with COMMAND_LOCK:
         is_ewaste = verdict == "MACH DIEN TU"
         should_open_lid = is_ewaste
-        if source == "camera":
+        if source in ("camera", "server_camera"):
             now = time.monotonic()
             if now - CAMERA_LAST_ANALYSIS_AT > CAMERA_DETECTION_TIMEOUT_SECONDS:
                 CAMERA_EWASTE_DETECTED = False
@@ -356,6 +457,7 @@ def start_bin_session():
             "attempts": 0,
             "stage": "awaiting_otp",
             "expiresAt": now + BIN_SESSION_TTL_SECONDS,
+            "lastRejectCommandAt": None,
         }
 
     return jsonify(
@@ -628,6 +730,57 @@ def health():
     )
 
 
+@app.get("/api/camera/status")
+def camera_status():
+    ready, error = start_server_camera()
+    if not ready:
+        return jsonify(error=error), 503
+    return jsonify(status="ok", ready=True)
+
+
+@app.get("/api/camera/frame")
+def camera_frame():
+    frame = latest_server_camera_frame()
+    if frame is None:
+        ready, error = start_server_camera()
+        if not ready:
+            return jsonify(error=error), 503
+        frame = latest_server_camera_frame()
+    if frame is None:
+        return jsonify(error="Webcam máy chủ chưa có khung hình."), 503
+    return Response(frame, mimetype="image/jpeg")
+
+
+@app.get("/api/camera/stream")
+def camera_stream():
+    ready, error = start_server_camera()
+    if not ready:
+        return jsonify(error=error), 503
+
+    def frames():
+        last_frame = None
+        while True:
+            frame = latest_server_camera_frame()
+            if frame is not None and frame != last_frame:
+                last_frame = frame
+                yield (
+                    b"--frame\r\n"
+                    b"Content-Type: image/jpeg\r\n"
+                    b"Content-Length: "
+                    + str(len(frame)).encode("ascii")
+                    + b"\r\n\r\n"
+                    + frame
+                    + b"\r\n"
+                )
+            time.sleep(0.05)
+
+    return Response(
+        frames(),
+        mimetype="multipart/x-mixed-replace; boundary=frame",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.post("/api/analyze")
 def analyze_image():
     source = request.form.get("source", "upload")
@@ -645,13 +798,20 @@ def analyze_image():
             if session["stage"] != "awaiting_scan":
                 return jsonify(error="Phiên này chưa sẵn sàng để quét vật thể."), 409
 
-    image_file = request.files.get("image")
-    if image_file is None or not image_file.filename:
-        return jsonify(error="Vui lòng chọn ảnh để phân tích."), 400
-
-    encoded_image = image_file.read()
+    if source in ("server_camera", "guided"):
+        encoded_image = latest_server_camera_frame()
+        if encoded_image is None:
+            ready, error = start_server_camera()
+            if not ready:
+                return jsonify(error=error), 503
+            encoded_image = latest_server_camera_frame()
+    else:
+        image_file = request.files.get("image")
+        if image_file is None or not image_file.filename:
+            return jsonify(error="Vui lòng chọn ảnh để phân tích."), 400
+        encoded_image = image_file.read()
     if not encoded_image:
-        return jsonify(error="Tệp ảnh đang trống."), 400
+        return jsonify(error="Không nhận được khung hình từ webcam máy chủ."), 503
 
     image = cv2.imdecode(np.frombuffer(encoded_image, dtype=np.uint8), cv2.IMREAD_COLOR)
     if image is None:
@@ -663,7 +823,7 @@ def analyze_image():
     if width * height > MAX_IMAGE_PIXELS:
         return jsonify(error="Kích thước ảnh quá lớn để phân tích."), 413
 
-    if source == "camera":
+    if source in ("camera", "server_camera"):
         image = cv2.resize(image, (camera_python.AW, camera_python.AH))
     elif width > camera_python.AW:
         resized_height = max(1, int(round(height * camera_python.AW / width)))
@@ -723,13 +883,29 @@ def analyze_image():
     device_command_sent = False
     lid_open_command_error = None
     if is_guided_scan:
-        command = "ALLOW_ITEM" if item_approved else "ITEM_REJECTED"
-        try:
-            send_esp32_command(command)
-            device_command_sent = True
-            lid_open_command_sent = item_approved
-        except RuntimeError as error:
-            lid_open_command_error = str(error)
+        command = "ALLOW_ITEM" if item_approved else None
+        if not item_approved:
+            with BIN_SESSION_LOCK:
+                session = BIN_SESSIONS.get(guided_session_id)
+                now = time.monotonic()
+                last_reject_command_at = (
+                    session.get("lastRejectCommandAt") if session is not None else None
+                )
+                if session is not None and (
+                    last_reject_command_at is None
+                    or now - last_reject_command_at
+                    >= BIN_SESSION_REJECT_COMMAND_INTERVAL_SECONDS
+                ):
+                    session["lastRejectCommandAt"] = now
+                    command = "ITEM_REJECTED"
+
+        if command is not None:
+            try:
+                send_esp32_command(command)
+                device_command_sent = True
+                lid_open_command_sent = item_approved
+            except RuntimeError as error:
+                lid_open_command_error = str(error)
 
         with BIN_SESSION_LOCK:
             session = BIN_SESSIONS.get(guided_session_id)
